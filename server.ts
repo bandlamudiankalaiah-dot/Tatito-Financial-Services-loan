@@ -20,6 +20,9 @@ import agentsRoutes from './backend/routes/agents.routes.ts';
 import notificationsRoutes from './backend/routes/notifications.routes.ts';
 import superappRoutes from './backend/routes/superapp.routes.ts';
 import liveRoutes from './backend/routes/live.routes.ts';
+import docsRoutes from './backend/routes/docs.routes.ts';
+import { WebSocketServer } from 'ws';
+import { registerWebSocketServer } from './backend/services/realtime.ts';
 
 import { getJwtSecret } from './backend/middleware/auth.ts';
 import { apiRateLimiter } from './backend/middleware/rateLimiter.ts';
@@ -143,6 +146,7 @@ app.use('/api/agents', agentsRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/superapp', superappRoutes);
 app.use('/api/live', liveRoutes);
+app.use('/api', docsRoutes);
 
 // Contact / Enquiries endpoint
 app.post('/api/contact', (req: Request, res: Response) => {
@@ -237,9 +241,14 @@ export async function startServer() {
     });
   }
 
-  return app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Tatito Financial Services Full-Stack Server running at http://0.0.0.0:${PORT}`);
   });
+
+  const wss = new WebSocketServer({ server: httpServer, path: '/ws/notifications' });
+  registerWebSocketServer(wss);
+
+  return httpServer;
 }
 
 // Auto-start when executed directly (not imported by test runner or Vercel serverless)

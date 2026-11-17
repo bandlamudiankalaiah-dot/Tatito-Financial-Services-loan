@@ -4,8 +4,8 @@ import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import {
   Send, QrCode, Smartphone, Wallet, Repeat, Receipt, ShieldCheck,
-  CheckCircle2, AlertCircle, ArrowUpRight, ArrowDownLeft, Building2,
-  Pause, Play, XCircle, RefreshCw
+  CheckCircle2, AlertCircle, Building2, Pause, Play, XCircle,
+  Search, Download, UserPlus, Trash2, RefreshCw
 } from 'lucide-react';
 
 const BILL_CATEGORIES = [
@@ -14,14 +14,17 @@ const BILL_CATEGORIES = [
   { id: 'dth', icon: '📡', name: 'DTH Recharge', defaultOp: 'Tata Play / Sun Direct', placeholder: 'Subscriber ID (10 digits)' },
   { id: 'electricity', icon: '💡', name: 'Electricity Bill', defaultOp: 'APSPDCL (Southern Power AP)', placeholder: '13-digit Service No (1009823412034)' },
   { id: 'water', icon: '🚰', name: 'Water Bill', defaultOp: 'Kadapa Municipal Water', placeholder: 'Assessment / Tap Number' },
-  { id: 'gas', icon: '🔥', name: 'Piped & Cylinder Gas', defaultOp: 'Indane / HP Gas / Bharatgas', placeholder: 'LPG ID / Consumer Number' },
-  { id: 'broadband', icon: '🌐', name: 'Broadband & Landline', defaultOp: 'ACT Fibernet / JioFiber', placeholder: 'Account / Landline No' },
+  { id: 'gas', icon: '🔥', name: 'LPG Gas Cylinder', defaultOp: 'Indane / HP Gas / Bharatgas', placeholder: 'LPG Consumer ID' },
+  { id: 'piped_gas', icon: '⛽', name: 'Piped Gas (PNG)', defaultOp: 'Bhagyanagar / AP Gas Distribution', placeholder: 'BP / Customer Number' },
+  { id: 'broadband', icon: '🌐', name: 'Broadband', defaultOp: 'ACT Fibernet / JioFiber', placeholder: 'Account / User ID' },
+  { id: 'landline', icon: '☎️', name: 'Landline', defaultOp: 'BSNL AP Landline / Airtel', placeholder: 'STD Code + Landline No' },
   { id: 'fastag', icon: '🚗', name: 'FASTag Recharge', defaultOp: 'NHAI / SBI FASTag', placeholder: 'Vehicle Reg No (e.g. AP04AB1234)' },
   { id: 'credit_card', icon: '💳', name: 'Credit Card Bill', defaultOp: 'SBI Card / HDFC / ICICI', placeholder: 'Last 4 Digits & Mobile' },
   { id: 'insurance_premium', icon: '🩺', name: 'Insurance Premium', defaultOp: 'LIC / Star Health / HDFC Life', placeholder: 'Policy Number' },
   { id: 'rent', icon: '🏠', name: 'Rent Payment', defaultOp: 'Landlord Bank / UPI Settlement', placeholder: 'Landlord UPI ID or Account' },
   { id: 'education_fees', icon: '🎓', name: 'Education Fees', defaultOp: 'AP Universities & Schools', placeholder: 'Student Roll / Admission No' },
-  { id: 'municipal_tax', icon: '🏛️', name: 'Municipal Property Tax', defaultOp: 'CDMA Andhra Pradesh', placeholder: 'Property Assessment No' },
+  { id: 'municipal_tax', icon: '🏛️', name: 'Municipal Tax', defaultOp: 'CDMA Andhra Pradesh', placeholder: 'Property Assessment No' },
+  { id: 'subscriptions', icon: '🎬', name: 'Subscriptions', defaultOp: 'OTT / Cloud / News Bundles', placeholder: 'Registered Email / Mobile' },
 ];
 
 const formatINR = (n: number) => '₹' + Math.round(Number(n || 0)).toLocaleString('en-IN');
@@ -33,12 +36,12 @@ export const PaymentsHubPage: React.FC = () => {
 
   const [upiData, setUpiData] = useState<any>(null);
   const [mandates, setMandates] = useState<any[]>([]);
+  const [walletData, setWalletData] = useState<any>(null);
   const [walletTxns, setWalletTxns] = useState<any[]>([]);
   const [billHistory, setBillHistory] = useState<any[]>([]);
   const [walletBalance, setWalletBalance] = useState<number>(user?.wallet_balance || 24850);
   const [ledgerFilter, setLedgerFilter] = useState<'all' | 'credit' | 'debit'>('all');
 
-  // Toast / status banner
   const [notice, setNotice] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [selectedReceipt, setSelectedReceipt] = useState<any | null>(null);
 
@@ -49,7 +52,21 @@ export const PaymentsHubPage: React.FC = () => {
   const [upiAmount, setUpiAmount] = useState('1500');
   const [upiNote, setUpiNote] = useState('Instant UPI transfer');
   const [paymentSource, setPaymentSource] = useState<'wallet' | 'bank'>('wallet');
+  const [testOutcome, setTestOutcome] = useState<'success' | 'pending' | 'failure'>('success');
   const [upiBusy, setUpiBusy] = useState(false);
+
+  // Bank Account Linking & Balance Check state
+  const [showLinkBank, setShowLinkBank] = useState(false);
+  const [newBankName, setNewBankName] = useState('HDFC Bank (Kadapa Branch)');
+  const [newBankAccNo, setNewBankAccNo] = useState('501002948172');
+  const [newBankIfsc, setNewBankIfsc] = useState('HDFC0001822');
+  const [checkedBalances, setCheckedBalances] = useState<Record<string, number>>({});
+
+  // Beneficiaries state
+  const [showAddBen, setShowAddBen] = useState(false);
+  const [benName, setBenName] = useState('');
+  const [benVpa, setBenVpa] = useState('');
+  const [benNick, setBenNick] = useState('');
 
   // 2. Scan & Pay + Dynamic QR state
   const [scanVpa, setScanVpa] = useState('svstore.kdp@tatitoupi');
@@ -60,7 +77,7 @@ export const PaymentsHubPage: React.FC = () => {
   const [dynQrNote, setDynQrNote] = useState('Shop Invoice Payment');
   const [generatedQr, setGeneratedQr] = useState<any | null>(null);
 
-  // 3. 13-Category Bill Payment state
+  // 3. 16-Category Bill Payment state
   const [selectedBillCat, setSelectedBillCat] = useState(BILL_CATEGORIES[3]); // Electricity default
   const [billOperator, setBillOperator] = useState(BILL_CATEGORIES[3].defaultOp);
   const [billAccountNo, setBillAccountNo] = useState('1009823412034');
@@ -78,6 +95,11 @@ export const PaymentsHubPage: React.FC = () => {
   const [newMandateCat, setNewMandateCat] = useState('Utility Bill');
   const [newMandateAmt, setNewMandateAmt] = useState('1500');
 
+  // 6. History Search & Filter
+  const [historySearch, setHistorySearch] = useState('');
+  const [historyStatusFilter, setHistoryStatusFilter] = useState('ALL');
+  const [historyChannelFilter, setHistoryChannelFilter] = useState('ALL');
+
   const loadAllPaymentData = async () => {
     if (!isAuthenticated) return;
     try {
@@ -89,6 +111,7 @@ export const PaymentsHubPage: React.FC = () => {
       ]);
       setUpiData(upi);
       setMandates(mnd.mandates || []);
+      setWalletData(wal);
       setWalletBalance(wal.wallet_balance ?? upi.wallet_balance ?? 24850);
       setWalletTxns(wal.transactions || []);
       setBillHistory(pHist || []);
@@ -131,20 +154,95 @@ export const PaymentsHubPage: React.FC = () => {
           amount: amt,
           note: upiNote,
           direction: upiMode === 'self' ? 'self_transfer' : 'send',
-          payment_source: paymentSource
+          payment_source: paymentSource,
+          simulate_failure: testOutcome === 'failure',
+          simulate_pending: testOutcome === 'pending'
         });
         setSelectedReceipt(res.transaction);
         setNotice({
           type: 'success',
-          text: `${formatINR(amt)} transferred (${res.transaction.transaction_ref}) · +${res.reward_points_earned} Reward Points!`
+          text: `${formatINR(amt)} processed (${res.transaction.transaction_ref} · ${res.status})${res.reward_points_earned ? ` · +${res.reward_points_earned} Reward Points!` : ''}`
         });
       }
       await refreshUser();
       await loadAllPaymentData();
     } catch (err: any) {
       setNotice({ type: 'error', text: err.message || 'UPI operation failed' });
+      await loadAllPaymentData();
     } finally {
       setUpiBusy(false);
+    }
+  };
+
+  const handleLinkBank = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      await api.linkBankAccount({
+        bank_name: newBankName,
+        account_number: newBankAccNo,
+        ifsc: newBankIfsc
+      });
+      setShowLinkBank(false);
+      setNotice({ type: 'success', text: `${newBankName} linked in UPI sandbox.` });
+      await loadAllPaymentData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleCheckBankBalance = async (accId: string) => {
+    try {
+      const res = await api.checkBankBalance(accId);
+      setCheckedBalances((prev) => ({ ...prev, [accId]: res.balance }));
+      setNotice({ type: 'success', text: `${res.bank_name} balance fetched: ${formatINR(res.balance)} (${res.disclaimer})` });
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleSetPrimaryBank = async (accId: string) => {
+    try {
+      await api.setPrimaryBankAccount(accId);
+      setNotice({ type: 'success', text: 'Primary UPI settlement bank updated.' });
+      await loadAllPaymentData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleSaveBeneficiary = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!benName || !benVpa) return;
+    try {
+      await api.saveBeneficiary({ name: benName, vpa: benVpa, nickname: benNick || 'Saved Contact' });
+      setBenName('');
+      setBenVpa('');
+      setBenNick('');
+      setShowAddBen(false);
+      setNotice({ type: 'success', text: 'Beneficiary saved to quick transfer directory.' });
+      await loadAllPaymentData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleDeleteBeneficiary = async (id: string) => {
+    try {
+      await api.deleteBeneficiary(id);
+      await loadAllPaymentData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleRespondRequest = async (id: string, action: 'APPROVE' | 'DECLINE') => {
+    try {
+      const res = await api.respondPaymentRequest(id, action);
+      setNotice({ type: 'success', text: `Collect request ${action === 'APPROVE' ? 'approved & settled' : 'declined'} (${res.status}).` });
+      await refreshUser();
+      await loadAllPaymentData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
     }
   };
 
@@ -318,7 +416,7 @@ export const PaymentsHubPage: React.FC = () => {
           </div>
           <h1 className="text-xl font-bold text-[var(--ink)]">Tatito Payments, UPI &amp; BBPS Hub</h1>
           <p className="text-sm text-[var(--mut)]">
-            Log in to send or receive money via UPI sandbox, scan QR codes, pay 13+ recharge &amp; utility bill categories, or manage your Tatito Escrow Wallet.
+            Log in to send or receive money via UPI sandbox, scan QR codes, pay 16+ recharge &amp; utility bill categories, or manage your Tatito Escrow Wallet.
           </p>
           <div className="flex justify-center gap-3 pt-2">
             <Link to="/login" className="bg-[var(--ac)] text-[var(--ai)] px-5 py-2.5 rounded-[10px] font-semibold text-sm">
@@ -336,16 +434,73 @@ export const PaymentsHubPage: React.FC = () => {
   const tabs = [
     { id: 'upi', label: 'Send & Receive (UPI)', icon: Send },
     { id: 'qr', label: 'Scan & QR Codes', icon: QrCode },
-    { id: 'bills', label: 'Recharges & Bills (13)', icon: Smartphone },
+    { id: 'bills', label: 'Recharges & Bills (16)', icon: Smartphone },
     { id: 'wallet', label: 'Tatito Wallet', icon: Wallet },
     { id: 'autopay', label: 'UPI AutoPay', icon: Repeat },
-    { id: 'history', label: 'History & Refunds', icon: Receipt },
+    { id: 'history', label: 'History & Statements', icon: Receipt },
   ];
 
   const filteredWalletTxns = walletTxns.filter((t) => {
     if (ledgerFilter === 'all') return true;
     return t.transaction_type === ledgerFilter;
   });
+
+  // Combined searchable transactions for History tab
+  const unifiedHistory = [
+    ...(upiData?.transactions || []).map((t: any) => ({
+      id: t.id,
+      ref: t.transaction_ref,
+      name: t.counterparty_name,
+      identifier: t.counterparty_vpa,
+      channel: 'UPI',
+      mode: t.payment_mode,
+      status: t.status || 'DEMO_SUCCESS',
+      refund_status: t.refund_status || 'NONE',
+      amount: t.amount,
+      created_at: t.created_at,
+      canRefund: t.refund_status === 'NONE' && t.status !== 'FAILED'
+    })),
+    ...billHistory.map((b: any) => ({
+      id: `bh-${b.id}`,
+      ref: b.payment_ref,
+      name: b.operator_name,
+      identifier: b.account_identifier,
+      channel: 'BBPS',
+      mode: `BBPS ${b.payment_mode}`,
+      status: b.status || 'DEMO_SUCCESS',
+      refund_status: 'NONE',
+      amount: b.amount,
+      created_at: b.created_at,
+      canRefund: false
+    }))
+  ].filter((item) => {
+    if (historyStatusFilter !== 'ALL' && item.status !== historyStatusFilter) return false;
+    if (historyChannelFilter !== 'ALL' && item.channel !== historyChannelFilter) return false;
+    if (historySearch.trim()) {
+      const q = historySearch.toLowerCase();
+      return (
+        String(item.ref).toLowerCase().includes(q) ||
+        String(item.name).toLowerCase().includes(q) ||
+        String(item.identifier).toLowerCase().includes(q)
+      );
+    }
+    return true;
+  });
+
+  const handleExportHistoryCsv = () => {
+    let csv = 'Reference,Counterparty,Identifier,Channel,Mode,Status,Amount_INR,Timestamp\n';
+    unifiedHistory.forEach((h) => {
+      csv += `"${h.ref}","${h.name}","${h.identifier}","${h.channel}","${h.mode}","${h.status}",${h.amount},"${h.created_at}"\n`;
+    });
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `Tatito_Payment_Statement_${new Date().toISOString().split('T')[0]}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+  };
 
   return (
     <div className="max-w-[1100px] mx-auto px-[18px] pt-[22px] pb-[72px] space-y-6">
@@ -370,7 +525,7 @@ export const PaymentsHubPage: React.FC = () => {
             {formatINR(walletBalance)}
           </div>
           <div className="text-[11px] text-[var(--ac2)] font-semibold">
-             SBI •••• 4821 &amp; UBI •••• 9104 Linked
+            {(upiData?.linked_accounts || []).length || 2} Linked Bank Accounts
           </div>
         </div>
       </div>
@@ -402,8 +557,8 @@ export const PaymentsHubPage: React.FC = () => {
         <div
           className={`p-3.5 rounded-xl border text-xs sm:text-sm flex items-center justify-between gap-2 ${
             notice.type === 'success'
-              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
-              : 'bg-rose-50 border-rose-200 text-rose-800'
+              ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+              : 'bg-rose-50 dark:bg-rose-950/50 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
           }`}
         >
           <div className="flex items-center gap-2">
@@ -447,28 +602,76 @@ export const PaymentsHubPage: React.FC = () => {
               </div>
             </div>
 
-            {/* Quick Contacts Chips */}
+            {/* Saved Beneficiaries & Quick Add */}
             {upiMode !== 'self' && (
-              <div>
-                <div className="text-xs text-[var(--mut)] mb-2">Quick Contacts:</div>
-                <div className="flex flex-wrap gap-2">
-                  {[
-                    { name: 'Suresh Reddy', vpa: 'suresh.reddy@tatitoupi' },
-                    { name: 'Lakshmi Narayana', vpa: 'lakshmi.rao@tatitoupi' },
-                    { name: 'Kiran Naidu', vpa: 'kiran.naidu@tatitoupi' },
-                    { name: 'SV Provision Store', vpa: 'svstore.kdp@tatitoupi' },
-                  ].map((c) => (
-                    <button
-                      key={c.vpa}
-                      type="button"
-                      onClick={() => {
-                        setRecipientName(c.name);
-                        setRecipientVpa(c.vpa);
-                      }}
-                      className="px-3 py-1.5 rounded-full text-xs font-medium bg-[var(--bg)] border border-[var(--line)] text-[var(--ink)] hover:border-[var(--ac)] cursor-pointer"
-                    >
-                      👤 {c.name}
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="text-[var(--mut)] font-semibold">Saved Beneficiaries:</span>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddBen(!showAddBen)}
+                    className="inline-flex items-center gap-1 text-[var(--lt)] font-semibold cursor-pointer hover:underline"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" /> {showAddBen ? 'Cancel' : 'Add Beneficiary'}
+                  </button>
+                </div>
+
+                {showAddBen && (
+                  <form onSubmit={handleSaveBeneficiary} className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Full Name"
+                      value={benName}
+                      onChange={(e) => setBenName(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)]"
+                    />
+                    <input
+                      type="text"
+                      required
+                      placeholder="UPI ID or Mobile"
+                      value={benVpa}
+                      onChange={(e) => setBenVpa(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)]"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Nickname"
+                      value={benNick}
+                      onChange={(e) => setBenNick(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)]"
+                    />
+                    <button type="submit" className="px-3 py-1.5 rounded-lg bg-[var(--ac)] text-[var(--ai)] font-semibold cursor-pointer">
+                      Save Payee
                     </button>
+                  </form>
+                )}
+
+                <div className="flex flex-wrap gap-2">
+                  {(upiData?.beneficiaries || []).map((c: any) => (
+                    <div
+                      key={c.id}
+                      className="inline-flex items-center gap-1.5 pl-3 pr-2 py-1 rounded-full text-xs font-medium bg-[var(--bg)] border border-[var(--line)] text-[var(--ink)]"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setRecipientName(c.name);
+                          setRecipientVpa(c.vpa);
+                        }}
+                        className="cursor-pointer hover:text-[var(--lt)]"
+                      >
+                        {c.name}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteBeneficiary(c.id)}
+                        className="text-[var(--mut)] hover:text-rose-500 cursor-pointer"
+                        title="Remove beneficiary"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
                   ))}
                 </div>
               </div>
@@ -529,22 +732,39 @@ export const PaymentsHubPage: React.FC = () => {
                       className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
                     >
                       <option value="wallet">Tatito Wallet ({formatINR(walletBalance)})</option>
-                      <option value="bank">SBI Savings •••• 4821 (UPI Sandbox)</option>
+                      <option value="bank">Linked Primary Bank (UPI Sandbox)</option>
                     </select>
                   </label>
                 )}
               </div>
 
-              <label className="block text-xs text-[var(--mut)]">
-                Remarks / Note
-                <input
-                  type="text"
-                  value={upiNote}
-                  onChange={(e) => setUpiNote(e.target.value)}
-                  placeholder="Optional payment note"
-                  className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
-                />
-              </label>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <label className="block text-xs text-[var(--mut)]">
+                  Remarks / Note
+                  <input
+                    type="text"
+                    value={upiNote}
+                    onChange={(e) => setUpiNote(e.target.value)}
+                    placeholder="Optional payment note"
+                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                  />
+                </label>
+
+                {upiMode !== 'request' && (
+                  <label className="block text-xs text-[var(--mut)]">
+                    Sandbox Outcome Mode
+                    <select
+                      value={testOutcome}
+                      onChange={(e) => setTestOutcome(e.target.value as 'success' | 'pending' | 'failure')}
+                      className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                    >
+                      <option value="success">Normal Sandbox Success</option>
+                      <option value="pending">Test Pending Confirmation</option>
+                      <option value="failure">Test Failed / Bank Decline</option>
+                    </select>
+                  </label>
+                )}
+              </div>
 
               <div className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-[11px] text-[var(--mut)] flex items-center gap-2">
                 <ShieldCheck className="w-4 h-4 text-[var(--lt)] shrink-0" />
@@ -572,39 +792,133 @@ export const PaymentsHubPage: React.FC = () => {
           {/* Right Column: Linked Accounts & Payment Requests */}
           <div className="lg:col-span-5 space-y-5">
             <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
-              <h3 className="text-base font-bold text-[var(--ink)] m-0">Linked Bank Accounts</h3>
+              <div className="flex items-center justify-between">
+                <h3 className="text-base font-bold text-[var(--ink)] m-0">Linked Bank Accounts</h3>
+                <button
+                  type="button"
+                  onClick={() => setShowLinkBank(!showLinkBank)}
+                  className="text-xs font-semibold text-[var(--lt)] cursor-pointer hover:underline"
+                >
+                  {showLinkBank ? 'Close' : '+ Link Bank'}
+                </button>
+              </div>
+
+              {showLinkBank && (
+                <form onSubmit={handleLinkBank} className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] space-y-2 text-xs">
+                  <input
+                    type="text"
+                    required
+                    placeholder="Bank Name (e.g. HDFC Bank Kadapa)"
+                    value={newBankName}
+                    onChange={(e) => setNewBankName(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)]"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <input
+                      type="text"
+                      required
+                      placeholder="Account Number"
+                      value={newBankAccNo}
+                      onChange={(e) => setNewBankAccNo(e.target.value)}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)] font-mono"
+                    />
+                    <input
+                      type="text"
+                      required
+                      placeholder="IFSC Code"
+                      value={newBankIfsc}
+                      onChange={(e) => setNewBankIfsc(e.target.value.toUpperCase())}
+                      className="px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)] font-mono"
+                    />
+                  </div>
+                  <button type="submit" className="w-full py-1.5 rounded-lg bg-[var(--ac)] text-[var(--ai)] font-semibold cursor-pointer">
+                    Link Bank Account [Sandbox]
+                  </button>
+                </form>
+              )}
+
               {(upiData?.linked_accounts || []).map((acc: any) => (
                 <div
                   key={acc.id}
-                  className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)] flex items-center justify-between gap-2 text-xs"
+                  className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)] space-y-2 text-xs"
                 >
-                  <div>
-                    <div className="font-bold text-[var(--ink)]">{acc.bank_name}</div>
-                    <div className="text-[var(--mut)] font-mono">{acc.masked_account} · {acc.upi_vpa}</div>
+                  <div className="flex items-start justify-between gap-2">
+                    <div>
+                      <div className="font-bold text-[var(--ink)] flex items-center gap-1.5">
+                        <Building2 className="w-3.5 h-3.5 text-[var(--lt)]" />
+                        <span>{acc.bank_name}</span>
+                      </div>
+                      <div className="text-[var(--mut)] font-mono">{acc.masked_account} · {acc.ifsc}</div>
+                      <div className="text-[11px] font-mono text-[var(--lt)]">{acc.upi_vpa}</div>
+                    </div>
+                    <div className="text-right">
+                      {acc.is_primary ? (
+                        <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400">PRIMARY</span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => handleSetPrimaryBank(acc.id)}
+                          className="text-[10px] font-semibold text-[var(--lt)] hover:underline cursor-pointer"
+                        >
+                          Set Primary
+                        </button>
+                      )}
+                      {checkedBalances[acc.id] !== undefined && (
+                        <div className="font-bold font-tabular text-[var(--ink)] mt-0.5">
+                          {formatINR(checkedBalances[acc.id])}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="text-right">
-                    <div className="font-bold font-tabular text-[var(--lt)]">{formatINR(acc.simulated_bank_balance)}</div>
-                    <div className="text-[10px] text-[var(--mut)]">Sandbox Balance</div>
+                  <div className="flex items-center justify-between pt-1.5 border-t border-[var(--line)]">
+                    <button
+                      type="button"
+                      onClick={() => handleCheckBankBalance(acc.id)}
+                      className="inline-flex items-center gap-1 text-[11px] font-semibold text-[var(--lt)] hover:underline cursor-pointer"
+                    >
+                      <RefreshCw className="w-3 h-3" /> Check Sandbox Balance
+                    </button>
+                    <span className="text-[10px] text-[var(--mut)]">NPCI PIN Safe</span>
                   </div>
                 </div>
               ))}
             </div>
 
             <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
-              <h3 className="text-base font-bold text-[var(--ink)] m-0">Incoming &amp; Outgoing Requests</h3>
+              <h3 className="text-base font-bold text-[var(--ink)] m-0">Incoming &amp; Outgoing Collect Requests</h3>
               {(upiData?.payment_requests || []).map((r: any) => (
                 <div
                   key={r.id}
-                  className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)] flex items-center justify-between text-xs"
+                  className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)] space-y-2 text-xs"
                 >
-                  <div>
-                    <div className="font-bold text-[var(--ink)]">{r.payer_name} ({r.payer_vpa})</div>
-                    <div className="text-[var(--mut)]">{r.note}</div>
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <div className="font-bold text-[var(--ink)]">{r.payer_name} ({r.payer_vpa})</div>
+                      <div className="text-[var(--mut)]">{r.note}</div>
+                    </div>
+                    <div className="text-right">
+                      <div className="font-bold font-tabular text-[var(--ink)]">{formatINR(r.amount)}</div>
+                      <span className="text-[10px] font-semibold text-amber-600">{r.status}</span>
+                    </div>
                   </div>
-                  <div className="text-right">
-                    <div className="font-bold font-tabular text-[var(--ink)]">{formatINR(r.amount)}</div>
-                    <span className="text-[10px] font-semibold text-amber-600">{r.status}</span>
-                  </div>
+                  {r.status === 'PENDING' && (
+                    <div className="flex gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => handleRespondRequest(r.id, 'APPROVE')}
+                        className="flex-1 py-1.5 rounded-lg bg-[var(--ac)] text-[var(--ai)] font-semibold cursor-pointer"
+                      >
+                        Approve &amp; Pay [Demo]
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRespondRequest(r.id, 'DECLINE')}
+                        className="px-3 py-1.5 rounded-lg border border-[var(--line)] text-[var(--mut)] cursor-pointer"
+                      >
+                        Decline
+                      </button>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>
@@ -615,8 +929,6 @@ export const PaymentsHubPage: React.FC = () => {
       {/* TAB 2: SCAN & PAY + CUSTOMER / DYNAMIC QR CODES */}
       {activeTab === 'qr' && (
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
-          
-          {/* Left: QR Scanner & Payment Confirmation */}
           <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
             <h2 className="text-lg font-bold text-[var(--ink)] m-0">Scan &amp; Pay Merchant QR</h2>
             <p className="text-xs text-[var(--mut)] m-0">
@@ -640,7 +952,7 @@ export const PaymentsHubPage: React.FC = () => {
                   }}
                   className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-[var(--bg)] border border-[var(--line)] text-[var(--ink)] hover:border-[var(--ac)] cursor-pointer"
                 >
-                  📷 Simulate Scan: {m.name}
+                  Scan: {m.name}
                 </button>
               ))}
             </div>
@@ -711,7 +1023,6 @@ export const PaymentsHubPage: React.FC = () => {
             </div>
           </div>
 
-          {/* Right: Customer Static QR & Dynamic Amount QR Generator */}
           <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
             <h2 className="text-lg font-bold text-[var(--ink)] m-0">My Receive QR &amp; Dynamic QR</h2>
             <div className="p-5 rounded-2xl bg-[var(--bg)] border border-[var(--line)] text-center space-y-2">
@@ -766,18 +1077,17 @@ export const PaymentsHubPage: React.FC = () => {
               </button>
             </form>
           </div>
-
         </div>
       )}
 
-      {/* TAB 3: 13-CATEGORY RECHARGES & BILL PAYMENTS */}
+      {/* TAB 3: 16-CATEGORY RECHARGES & BILL PAYMENTS */}
       {activeTab === 'bills' && (
         <div className="space-y-5">
           <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5">
             <h2 className="text-lg font-bold text-[var(--ink)] m-0 mb-3">
-              Select Recharge or Bill Category (13 Categories)
+              Select Recharge or Bill Category (16 BBPS Categories)
             </h2>
-            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2.5">
+            <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-4 lg:grid-cols-4 gap-2.5">
               {BILL_CATEGORIES.map((cat) => {
                 const active = selectedBillCat.id === cat.id;
                 return (
@@ -795,7 +1105,7 @@ export const PaymentsHubPage: React.FC = () => {
                         : 'bg-[var(--bg)] text-[var(--ink)] border-[var(--line)] hover:border-[var(--ac)]'
                     }`}
                   >
-                    <span className="text-xl">{cat.icon}</span>
+                    <span className="text-lg">{cat.icon}</span>
                     <span className="text-xs leading-tight">{cat.name}</span>
                   </button>
                 );
@@ -867,79 +1177,108 @@ export const PaymentsHubPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 4: TATITO WALLET & LEDGER */}
+      {/* TAB 4: TATITO WALLET, KYC LIMITS & LEDGER */}
       {activeTab === 'wallet' && (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-5 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-lg font-bold text-[var(--ink)] m-0">Wallet Add / Withdraw</h2>
-              <div className="flex gap-1 bg-[var(--bg)] p-1 rounded-lg text-xs font-semibold">
-                <button
-                  type="button"
-                  onClick={() => setWalletAction('add')}
-                  className={`px-3 py-1 rounded-md cursor-pointer ${walletAction === 'add' ? 'bg-[var(--ac)] text-[var(--ai)]' : 'text-[var(--mut)]'}`}
-                >
-                  + Add Money
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWalletAction('withdraw')}
-                  className={`px-3 py-1 rounded-md cursor-pointer ${walletAction === 'withdraw' ? 'bg-[var(--ac)] text-[var(--ai)]' : 'text-[var(--mut)]'}`}
-                >
-                  Withdraw
-                </button>
-              </div>
-            </div>
-
-            <form onSubmit={handleWalletTransfer} className="space-y-3">
-              <label className="block text-xs text-[var(--mut)]">
-                Amount (₹)
-                <input
-                  type="number"
-                  min="100"
-                  max="500000"
-                  required
-                  value={walletAmount}
-                  onChange={(e) => setWalletAmount(e.target.value)}
-                  className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-base font-bold font-tabular"
-                />
-              </label>
-
-              {walletAction === 'add' ? (
-                <label className="block text-xs text-[var(--mut)]">
-                  Payment Method (Sandbox)
-                  <select
-                    value={walletChannel}
-                    onChange={(e) => setWalletChannel(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+          <div className="lg:col-span-5 space-y-4">
+            <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
+              <div className="flex items-center justify-between">
+                <h2 className="text-lg font-bold text-[var(--ink)] m-0">Wallet Add / Withdraw</h2>
+                <div className="flex gap-1 bg-[var(--bg)] p-1 rounded-lg text-xs font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setWalletAction('add')}
+                    className={`px-3 py-1 rounded-md cursor-pointer ${walletAction === 'add' ? 'bg-[var(--ac)] text-[var(--ai)]' : 'text-[var(--mut)]'}`}
                   >
-                    <option value="upi_sandbox">UPI Sandbox (Zero Fee)</option>
-                    <option value="netbanking">NetBanking Sandbox (SBI / HDFC)</option>
-                    <option value="rupay_debit">RuPay Debit Card Sandbox</option>
-                  </select>
-                </label>
-              ) : (
+                    + Add Money
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWalletAction('withdraw')}
+                    className={`px-3 py-1 rounded-md cursor-pointer ${walletAction === 'withdraw' ? 'bg-[var(--ac)] text-[var(--ai)]' : 'text-[var(--mut)]'}`}
+                  >
+                    Withdraw
+                  </button>
+                </div>
+              </div>
+
+              <form onSubmit={handleWalletTransfer} className="space-y-3">
                 <label className="block text-xs text-[var(--mut)]">
-                  Destination Bank Account
+                  Amount (₹)
                   <input
-                    type="text"
-                    value={walletBank}
-                    onChange={(e) => setWalletBank(e.target.value)}
-                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                    type="number"
+                    min="100"
+                    max="500000"
+                    required
+                    value={walletAmount}
+                    onChange={(e) => setWalletAmount(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-base font-bold font-tabular"
                   />
                 </label>
-              )}
 
-              <button
-                type="submit"
-                disabled={upiBusy}
-                className="w-full py-2.5 px-4 rounded-[10px] bg-[var(--ac)] text-[var(--ai)] font-semibold text-sm cursor-pointer"
-              >
-                {walletAction === 'add'
-                  ? `Add ${formatINR(Number(walletAmount || 0))} to Wallet [Demo]`
-                  : `Withdraw ${formatINR(Number(walletAmount || 0))} to Bank [Demo]`}
-              </button>
-            </form>
+                {walletAction === 'add' ? (
+                  <label className="block text-xs text-[var(--mut)]">
+                    Payment Method (Sandbox)
+                    <select
+                      value={walletChannel}
+                      onChange={(e) => setWalletChannel(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                    >
+                      <option value="upi_sandbox">UPI Sandbox (Zero Fee)</option>
+                      <option value="netbanking">NetBanking Sandbox (SBI / HDFC)</option>
+                      <option value="rupay_debit">RuPay Debit Card Sandbox</option>
+                    </select>
+                  </label>
+                ) : (
+                  <label className="block text-xs text-[var(--mut)]">
+                    Destination Bank Account
+                    <input
+                      type="text"
+                      value={walletBank}
+                      onChange={(e) => setWalletBank(e.target.value)}
+                      className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                    />
+                  </label>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={upiBusy}
+                  className="w-full py-2.5 px-4 rounded-[10px] bg-[var(--ac)] text-[var(--ai)] font-semibold text-sm cursor-pointer"
+                >
+                  {walletAction === 'add'
+                    ? `Add ${formatINR(Number(walletAmount || 0))} to Wallet [Demo]`
+                    : `Withdraw ${formatINR(Number(walletAmount || 0))} to Bank [Demo]`}
+                </button>
+              </form>
+            </div>
+
+            {/* Wallet KYC & RBI PPI Limits Card */}
+            <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between">
+                <span className="font-bold text-[var(--ink)]">Wallet KYC &amp; Transaction Limits</span>
+                <span className="font-mono font-bold text-[var(--lt)]">
+                  {walletData?.limits?.kyc_tier || 'FULL_KYC_SANDBOX'}
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-1">
+                <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--line)]">
+                  <div className="text-[10px] text-[var(--mut)]">Per Txn Limit</div>
+                  <div className="font-bold font-tabular text-[var(--ink)]">{formatINR(walletData?.limits?.per_txn_limit ?? 100000)}</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--line)]">
+                  <div className="text-[10px] text-[var(--mut)]">Daily Limit</div>
+                  <div className="font-bold font-tabular text-[var(--ink)]">{formatINR(walletData?.limits?.daily_limit ?? 200000)}</div>
+                </div>
+                <div className="p-2.5 rounded-lg bg-[var(--bg)] border border-[var(--line)]">
+                  <div className="text-[10px] text-[var(--mut)]">Monthly Cap</div>
+                  <div className="font-bold font-tabular text-[var(--ink)]">{formatINR(walletData?.limits?.monthly_limit ?? 1000000)}</div>
+                </div>
+              </div>
+              <div className="text-[11px] text-[var(--mut)]">
+                {walletData?.limits?.rbi_ppi_notice || 'Simulated PPI escrow limits shown for demonstration only.'}
+              </div>
+            </div>
           </div>
 
           <div className="lg:col-span-7 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
@@ -1102,12 +1441,58 @@ export const PaymentsHubPage: React.FC = () => {
         </div>
       )}
 
-      {/* TAB 6: PAYMENT HISTORY, DIGITAL RECEIPTS & REFUNDS */}
+      {/* TAB 6: PAYMENT HISTORY, SEARCH, FILTERS, CSV STATEMENTS & REFUNDS */}
       {activeTab === 'history' && (
         <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
-          <h2 className="text-lg font-bold text-[var(--ink)] m-0">
-            Unified UPI &amp; Bill Payment History
-          </h2>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <h2 className="text-lg font-bold text-[var(--ink)] m-0">
+              Unified UPI &amp; Bill Payment History ({unifiedHistory.length})
+            </h2>
+            <button
+              type="button"
+              onClick={handleExportHistoryCsv}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--ac)] text-[var(--ai)] text-xs font-semibold cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" /> Export Statement (CSV)
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
+            <div className="sm:col-span-6 relative">
+              <Search className="w-4 h-4 text-[var(--mut)] absolute left-3 top-2.5" />
+              <input
+                type="text"
+                placeholder="Search by ref, recipient, biller or VPA..."
+                value={historySearch}
+                onChange={(e) => setHistorySearch(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-xs"
+              />
+            </div>
+            <div className="sm:col-span-3">
+              <select
+                value={historyStatusFilter}
+                onChange={(e) => setHistoryStatusFilter(e.target.value)}
+                className="w-full px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-xs"
+              >
+                <option value="ALL">All Statuses</option>
+                <option value="DEMO_SUCCESS">Success (Sandbox)</option>
+                <option value="PENDING">Pending</option>
+                <option value="FAILED">Failed</option>
+              </select>
+            </div>
+            <div className="sm:col-span-3">
+              <select
+                value={historyChannelFilter}
+                onChange={(e) => setHistoryChannelFilter(e.target.value)}
+                className="w-full px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-xs"
+              >
+                <option value="ALL">All Channels</option>
+                <option value="UPI">UPI Transfers &amp; QR</option>
+                <option value="BBPS">BBPS Recharges &amp; Bills</option>
+              </select>
+            </div>
+          </div>
+
           <div className="overflow-x-auto">
             <table className="w-full text-xs sm:text-sm border-collapse">
               <thead>
@@ -1121,74 +1506,60 @@ export const PaymentsHubPage: React.FC = () => {
                 </tr>
               </thead>
               <tbody>
-                {(upiData?.transactions || []).map((t: any) => (
-                  <tr key={t.id} className="border-b border-[var(--line)]">
-                    <td className="py-2.5 px-3 font-mono text-[var(--ink)]">{t.transaction_ref}</td>
+                {unifiedHistory.map((item) => (
+                  <tr key={item.id} className="border-b last:border-b-0 border-[var(--line)]">
+                    <td className="py-2.5 px-3 font-mono text-[var(--ink)]">{item.ref}</td>
                     <td className="py-2.5 px-3 text-[var(--ink)]">
-                      <div className="font-semibold">{t.counterparty_name}</div>
-                      <div className="text-xs text-[var(--mut)]">{t.counterparty_vpa}</div>
+                      <div className="font-semibold">{item.name}</div>
+                      <div className="text-xs text-[var(--mut)]">{item.identifier}</div>
                     </td>
-                    <td className="py-2.5 px-3 text-[var(--mut)]">{t.payment_mode}</td>
+                    <td className="py-2.5 px-3 text-[var(--mut)]">{item.mode}</td>
                     <td className="py-2.5 px-3">
-                      <span className="font-semibold text-[var(--lt)]">{t.status}</span>
-                      {t.refund_status !== 'NONE' && (
-                        <span className="block text-[10px] text-amber-600">{t.refund_status}</span>
+                      <span
+                        className={`font-semibold ${
+                          item.status === 'FAILED'
+                            ? 'text-rose-500'
+                            : item.status === 'PENDING'
+                            ? 'text-amber-600'
+                            : 'text-[var(--lt)]'
+                        }`}
+                      >
+                        {item.status}
+                      </span>
+                      {item.refund_status !== 'NONE' && (
+                        <span className="block text-[10px] text-amber-600">{item.refund_status}</span>
                       )}
                     </td>
                     <td className="py-2.5 px-3 text-right font-bold font-tabular text-[var(--ink)]">
-                      {formatINR(t.amount)}
+                      {formatINR(item.amount)}
                     </td>
                     <td className="py-2.5 px-3 text-right space-x-2 whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => setSelectedReceipt(t)}
-                        className="text-xs font-semibold text-[var(--lt)] hover:underline cursor-pointer"
-                      >
-                        Receipt
-                      </button>
-                      {t.refund_status === 'NONE' && (
-                        <button
-                          type="button"
-                          onClick={() => handleRefundRequest(t.transaction_ref)}
-                          className="text-xs font-semibold text-amber-600 hover:underline cursor-pointer"
-                        >
-                          Request Refund
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-                {billHistory.map((b: any) => (
-                  <tr key={`bh-${b.id}`} className="border-b last:border-b-0 border-[var(--line)]">
-                    <td className="py-2.5 px-3 font-mono text-[var(--ink)]">{b.payment_ref}</td>
-                    <td className="py-2.5 px-3 text-[var(--ink)]">
-                      <div className="font-semibold">{b.operator_name}</div>
-                      <div className="text-xs text-[var(--mut)]">{b.account_identifier}</div>
-                    </td>
-                    <td className="py-2.5 px-3 text-[var(--mut)]">BBPS {b.payment_mode}</td>
-                    <td className="py-2.5 px-3 font-semibold text-[var(--lt)]">{b.status}</td>
-                    <td className="py-2.5 px-3 text-right font-bold font-tabular text-[var(--ink)]">
-                      {formatINR(b.amount)}
-                    </td>
-                    <td className="py-2.5 px-3 text-right">
-                      <button
-                        type="button"
                         onClick={() =>
                           setSelectedReceipt({
-                            transaction_ref: b.payment_ref,
-                            counterparty_name: b.operator_name,
-                            counterparty_vpa: b.account_identifier,
-                            amount: b.amount,
-                            status: b.status,
-                            payment_mode: 'BBPS Utility Desk',
-                            created_at: b.created_at,
-                            note: 'Simulated BBPS receipt'
+                            transaction_ref: item.ref,
+                            counterparty_name: item.name,
+                            counterparty_vpa: item.identifier,
+                            amount: item.amount,
+                            status: item.status,
+                            payment_mode: item.mode,
+                            created_at: item.created_at
                           })
                         }
                         className="text-xs font-semibold text-[var(--lt)] hover:underline cursor-pointer"
                       >
                         Receipt
                       </button>
+                      {item.canRefund && (
+                        <button
+                          type="button"
+                          onClick={() => handleRefundRequest(item.ref)}
+                          className="text-xs font-semibold text-amber-600 hover:underline cursor-pointer"
+                        >
+                          Request Refund
+                        </button>
+                      )}
                     </td>
                   </tr>
                 ))}
@@ -1266,3 +1637,4 @@ export const PaymentsHubPage: React.FC = () => {
     </div>
   );
 };
+

@@ -1,21 +1,22 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
+import { useAuth } from '../context/AuthContext';
 import {
   Bell,
   CheckCircle2,
-  AlertCircle,
   Clock,
-  Filter,
   CheckCheck,
-  ShieldCheck,
   CreditCard,
   TrendingUp,
+  Wifi,
 } from 'lucide-react';
 
 export const NotificationsPage: React.FC = () => {
+  const { user } = useAuth();
   const [notifications, setNotifications] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [filter, setFilter] = useState<string>('all');
+  const [wsLive, setWsLive] = useState<boolean>(false);
 
   const loadNotifications = async () => {
     setLoading(true);
@@ -31,7 +32,44 @@ export const NotificationsPage: React.FC = () => {
 
   useEffect(() => {
     loadNotifications();
-  }, []);
+
+    if (typeof window === 'undefined' || !('WebSocket' in window)) return;
+    let socket: WebSocket | null = null;
+    try {
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const userIdParam = user?.id ? `?userId=${user.id}` : '';
+      socket = new WebSocket(`${proto}//${window.location.host}/ws/notifications${userIdParam}`);
+      socket.onopen = () => setWsLive(true);
+      socket.onclose = () => setWsLive(false);
+      socket.onerror = () => setWsLive(false);
+      socket.onmessage = (event) => {
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload?.event === 'NOTIFICATION_EVENT' && payload?.data) {
+            setNotifications((prev) => [
+              {
+                id: Date.now(),
+                title: payload.data.title,
+                message: payload.data.message,
+                type: payload.data.category || 'payments',
+                is_read: false,
+                created_at: payload.timestamp || new Date().toISOString(),
+              },
+              ...prev,
+            ]);
+          }
+        } catch {
+          // ignore malformed messages
+        }
+      };
+    } catch {
+      setWsLive(false);
+    }
+
+    return () => {
+      if (socket) socket.close();
+    };
+  }, [user?.id]);
 
   const handleMarkAsRead = async (id: number) => {
     try {
@@ -49,7 +87,7 @@ export const NotificationsPage: React.FC = () => {
     for (const item of unread) {
       try {
         await api.markNotificationRead(item.id);
-      } catch (e) {
+      } catch {
         // continue
       }
     }
@@ -57,19 +95,20 @@ export const NotificationsPage: React.FC = () => {
   };
 
   const filteredNotifications = notifications.filter((item) => {
+    const kind = (item.type || item.category || '').toLowerCase();
     if (filter === 'unread') return !item.is_read;
-    if (filter === 'loans') return item.type?.toLowerCase().includes('loan');
-    if (filter === 'investments') return item.type?.toLowerCase().includes('stock') || item.type?.toLowerCase().includes('invest');
-    if (filter === 'payments') return item.type?.toLowerCase().includes('pay') || item.type?.toLowerCase().includes('wallet');
+    if (filter === 'loans') return kind.includes('loan');
+    if (filter === 'investments') return kind.includes('stock') || kind.includes('invest');
+    if (filter === 'payments') return kind.includes('pay') || kind.includes('wallet') || kind.includes('upi');
     return true;
   });
 
   const getIcon = (type: string) => {
     const lower = type?.toLowerCase() || '';
-    if (lower.includes('loan')) return <CheckCircle2 className="w-5 h-5 text-[#003366]" />;
+    if (lower.includes('loan')) return <CheckCircle2 className="w-5 h-5 text-[#003366] dark:text-teal-300" />;
     if (lower.includes('stock') || lower.includes('invest')) return <TrendingUp className="w-5 h-5 text-teal-600" />;
-    if (lower.includes('pay') || lower.includes('wallet')) return <CreditCard className="w-5 h-5 text-emerald-600" />;
-    return <Bell className="w-5 h-5 text-blue-600" />;
+    if (lower.includes('pay') || lower.includes('wallet') || lower.includes('upi')) return <CreditCard className="w-5 h-5 text-emerald-600" />;
+    return <Bell className="w-5 h-5 text-blue-600 dark:text-teal-400" />;
   };
 
   return (
@@ -78,14 +117,21 @@ export const NotificationsPage: React.FC = () => {
         {/* Header */}
         <div className="bg-white rounded-2xl border border-slate-200/80 p-6 sm:p-8 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div>
-            <div className="flex items-center gap-2">
-              <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#003366] flex items-center justify-center">
+            <div className="flex items-center gap-2.5 flex-wrap">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 text-[#003366] dark:text-teal-300 flex items-center justify-center">
                 <Bell className="w-5 h-5" />
               </div>
               <h1 className="text-2xl font-bold text-slate-900 tracking-tight">Notification Center</h1>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold flex items-center gap-1 border ${
+                wsLive
+                  ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                  : 'bg-slate-100 text-slate-500 border-slate-200'
+              }`}>
+                <Wifi className="w-3 h-3" /> {wsLive ? 'LIVE WS STREAM' : 'SYNCED'}
+              </span>
             </div>
             <p className="text-xs text-slate-500 mt-1">
-              Real-time loan sanctions, EMI debit alerts, market executions, and account security notices
+              Real-time loan sanctions, EMI debit alerts, UPI receipts, and account security notices
             </p>
           </div>
 
@@ -112,7 +158,7 @@ export const NotificationsPage: React.FC = () => {
               onClick={() => setFilter(tab.id)}
               className={`px-3.5 py-1.5 rounded-full font-medium transition-all shrink-0 ${
                 filter === tab.id
-                  ? 'bg-[#003366] text-white shadow-xs'
+                  ? 'bg-[#003366] dark:bg-teal-700 text-white shadow-xs'
                   : 'bg-white border border-slate-200 text-slate-600 hover:bg-slate-50'
               }`}
             >
@@ -140,7 +186,7 @@ export const NotificationsPage: React.FC = () => {
                 }`}
               >
                 <div className="w-10 h-10 rounded-xl bg-slate-100 flex items-center justify-center shrink-0 mt-0.5">
-                  {getIcon(notif.type)}
+                  {getIcon(notif.type || notif.category)}
                 </div>
 
                 <div className="flex-1 min-w-0">
@@ -161,12 +207,12 @@ export const NotificationsPage: React.FC = () => {
 
                   <div className="mt-3 flex items-center gap-3">
                     <span className="text-[10px] font-mono uppercase px-2 py-0.5 bg-slate-100 text-slate-600 rounded">
-                      {notif.type}
+                      {notif.type || notif.category || 'system'}
                     </span>
                     {!notif.is_read && (
                       <button
                         onClick={() => handleMarkAsRead(notif.id)}
-                        className="text-[11px] font-semibold text-[#003366] hover:underline"
+                        className="text-[11px] font-semibold text-[#003366] dark:text-teal-300 hover:underline"
                       >
                         Mark as read
                       </button>

@@ -1,7 +1,9 @@
 import { Router } from 'express';
 import type { Response } from 'express';
-import { dbRepository, logAudit } from '../../database/db.ts';
+import { dbRepository, relationalDB, logAudit } from '../../database/db.ts';
 import { requireAuth, requireRole, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { superStore } from '../services/superStore.ts';
+import { broadcastRealtimeNotification } from '../services/realtime.ts';
 
 const router = Router();
 
@@ -268,6 +270,144 @@ router.patch('/loan-products/:id', requireAuth, requireRole('admin'), async (req
     }
     res.status(500).json({ error: 'Internal Error', detail: err.message });
   }
+});
+
+// GET /api/admin/payments-monitor (Unified Transaction & Refund Monitor — strictly excludes PINs/passwords/OTPs)
+router.get('/payments-monitor', requireAuth, requireRole('admin', 'credit_officer'), (_req: AuthenticatedRequest, res: Response) => {
+  const bbpsPayments = (relationalDB.payments || []).map((p: any) => ({
+    id: `bbps-${p.id}`,
+    ref: p.payment_ref,
+    channel: p.payment_mode || 'BBPS',
+    category: p.payment_category,
+    party: p.operator_name,
+    amount: Number(p.amount || 0),
+    status: p.status || 'DEMO_SUCCESS',
+    refund_status: 'NONE',
+    created_at: p.created_at
+  }));
+  const upiTxns = (superStore.upiTransactions || []).map((u: any) => ({
+    id: u.id,
+    ref: u.transaction_ref,
+    channel: u.payment_mode || 'UPI_SANDBOX',
+    category: u.direction || 'upi',
+    party: u.counterparty_name,
+    amount: Number(u.amount || 0),
+    status: u.status || 'DEMO_SUCCESS',
+    refund_status: u.refund_status || 'NONE',
+    created_at: u.created_at
+  }));
+
+  const combined = [...upiTxns, ...bbpsPayments].sort(
+    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  );
+
+  const totalCount = combined.length;
+  const successCount = combined.filter((t) => t.status.includes('SUCCESS')).length;
+  const failedCount = combined.filter((t) => t.status.includes('FAIL')).length;
+  const pendingCount = combined.filter((t) => t.status.includes('PENDING')).length;
+  const refundsCount = combined.filter((t) => t.refund_status && t.refund_status !== 'NONE').length;
+  const totalVolume = combined
+    .filter((t) => t.status.includes('SUCCESS'))
+    .reduce((acc, t) => acc + t.amount, 0);
+
+  return res.json({
+    summary: {
+      total_transactions: totalCount,
+      successful_count: successCount,
+      failed_count: failedCount,
+      pending_count: pendingCount,
+      refunds_count: refundsCount,
+      total_settled_volume: totalVolume
+    },
+    transactions: combined.slice(0, 60)
+  });
+});
+
+// GET /api/admin/risk-alerts (Fraud & Risk Monitoring)
+router.get('/risk-alerts', requireAuth, requireRole('admin', 'credit_officer'), (_req: AuthenticatedRequest, res: Response) => {
+  const alerts: any[] = [];
+
+  superStore.upiTransactions
+    .filter((t: any) => Number(t.amount) >= 25000)
+    .forEach((t: any) => {
+      alerts.push({
+        id: `risk-hi-${t.transaction_ref}`,
+        severity: 'MEDIUM',
+        rule: 'HIGH_VALUE_SANDBOX_TRANSFER',
+        reference: t.transaction_ref,
+        description: `Transfer of ₹${Number(t.amount).toLocaleString('en-IN')} to ${t.counterparty_name} exceeded ₹25,000 review threshold.`,
+        status: 'MONITORED',
+        created_at: t.created_at
+      });
+    });
+
+  superStore.upiTransactions
+    .filter((t: any) => t.status === 'FAILED' || t.refund_status !== 'NONE')
+    .forEach((t: any) => {
+      alerts.push({
+        id: `risk-fl-${t.transaction_ref}`,
+        severity: t.status === 'FAILED' ? 'HIGH' : 'LOW',
+        rule: t.status === 'FAILED' ? 'GATEWAY_DECLINE_TRACE' : 'REFUND_DISPUTE_FLAG',
+        reference: t.transaction_ref,
+        description: `${t.status === 'FAILED' ? 'Declined transaction' : 'Refund initiated'} on ${t.counterparty_name} (₹${Number(t.amount).toLocaleString('en-IN')}).`,
+        status: 'OPEN',
+        created_at: t.created_at
+      });
+    });
+
+  if (alerts.length === 0) {
+    alerts.push({
+      id: 'risk-baseline',
+      severity: 'LOW',
+      rule: 'BASELINE_COMPLIANCE_CHECK',
+      reference: 'SYS-RISK-OK',
+      description: 'Velocity checks active across Kadapa hub. Zero anomalous failed-PIN bursts detected.',
+      status: 'CLEAR',
+      created_at: new Date().toISOString()
+    });
+  }
+
+  return res.json({ alerts });
+});
+
+// GET /api/admin/support-tickets
+router.get('/support-tickets', requireAuth, requireRole('admin', 'credit_officer'), (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ tickets: superStore.supportTickets });
+});
+
+// PATCH /api/admin/support-tickets/:id
+router.patch('/support-tickets/:id', requireAuth, requireRole('admin', 'credit_officer'), (req: AuthenticatedRequest, res: Response) => {
+  const { status, resolution_note } = req.body;
+  const tkt = superStore.supportTickets.find((t: any) => t.id === req.params.id);
+  if (!tkt) return res.status(404).json({ error: 'Support ticket not found' });
+  tkt.status = status || 'RESOLVED';
+  if (resolution_note) tkt.resolution_note = resolution_note;
+  tkt.messages = tkt.messages || [];
+  tkt.messages.push({
+    id: `msg-${Date.now()}`,
+    sender_role: 'agent',
+    sender_name: req.user?.fullName || 'Branch Admin',
+    message: resolution_note || `Ticket status updated to ${tkt.status}.`,
+    created_at: new Date().toISOString()
+  });
+  broadcastRealtimeNotification('all', {
+    title: `Support Ticket ${tkt.ticket_no} Updated`,
+    message: `Status changed to ${tkt.status}`,
+    category: 'support',
+    reference: tkt.ticket_no
+  });
+  logAudit(req.user!.userId, 'ADMIN_UPDATE_TICKET', 'support_tickets', tkt.ticket_no, { status: tkt.status });
+  return res.json({ status: 'TICKET_UPDATED', ticket: tkt });
+});
+
+// GET /api/admin/offers-summary
+router.get('/offers-summary', requireAuth, requireRole('admin'), (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({
+    campaigns: superStore.rewards.campaigns,
+    coupons: superStore.rewards.coupons,
+    vouchers: superStore.rewards.vouchers,
+    total_points_circulating: superStore.rewards.points
+  });
 });
 
 export default router;

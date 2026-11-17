@@ -1227,6 +1227,210 @@ async function runMasterTestSuite() {
       `Status: ${liveStatusRes.status}, Bench: ${liveBenchRes.status}, Connect: ${liveConnectRes.status}`
     );
 
+    // -------------------------------------------------------------------------
+    // TEST 56: Mobile OTP Login, Sessions, Login History & Change Password
+    // -------------------------------------------------------------------------
+    const otpReqRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile: '9876543210' })
+    });
+    const otpReqData = await otpReqRes.json();
+    const otpLoginRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mobile: '9876543210', otp: '123456' })
+    });
+    const otpLoginData = await otpLoginRes.json();
+    const sessionsRes = await fetch(`${baseUrl}/api/auth/sessions`, {
+      headers: { 'Authorization': `Bearer ${otpLoginData.access_token}` }
+    });
+    const sessionsData = await sessionsRes.json();
+    const loginHistRes = await fetch(`${baseUrl}/api/auth/login-history`, {
+      headers: { 'Authorization': `Bearer ${otpLoginData.access_token}` }
+    });
+    const loginHistData = await loginHistRes.json();
+    assert(
+      'Auth Super-App: Mobile OTP request, OTP login, device sessions & login history verified',
+      otpReqRes.status === 200 &&
+        otpReqData.is_simulated === true &&
+        otpLoginRes.status === 200 &&
+        Boolean(otpLoginData.access_token) &&
+        sessionsRes.status === 200 &&
+        Array.isArray(sessionsData.sessions) &&
+        loginHistRes.status === 200 &&
+        Array.isArray(loginHistData.history),
+      `ReqOTP: ${otpReqRes.status}, LoginOTP: ${otpLoginRes.status}, Sessions: ${sessionsRes.status}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 57: User Security Settings, Account Action & Wallet Limits
+    // -------------------------------------------------------------------------
+    const settingsPutRes = await fetch(`${baseUrl}/api/users/settings`, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        preferred_language: 'Telugu',
+        biometric_lock_enabled: true,
+        mask_balances_by_default: false
+      })
+    });
+    const settingsPutData = await settingsPutRes.json();
+    const walletLimitsRes = await fetch(`${baseUrl}/api/wallet`, {
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const walletLimitsData = await walletLimitsRes.json();
+    const acctActionRes = await fetch(`${baseUrl}/api/users/account-action`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({ action: 'deactivate', reason: 'Automated QA check' })
+    });
+    assert(
+      'Security Settings & Wallet Limits: Preferences update, PPI KYC tier limits, and account lifecycle action succeed',
+      settingsPutRes.status === 200 &&
+        settingsPutData.settings?.preferred_language === 'Telugu' &&
+        walletLimitsRes.status === 200 &&
+        typeof walletLimitsData.limits?.daily_limit === 'number' &&
+        acctActionRes.status === 200,
+      `Settings: ${settingsPutRes.status}, WalletLimits: ${walletLimitsData.limits?.kyc_tier}, Action: ${acctActionRes.status}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 58: Bank Account Linking, Balance Check, Beneficiaries & 16 BBPS Categories
+    // -------------------------------------------------------------------------
+    const linkBankRes = await fetch(`${baseUrl}/api/superapp/upi/bank-accounts`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        bank_name: 'Andhra Pragathi Grameena Bank',
+        ifsc: 'APGB0001024',
+        account_number: '998811223344'
+      })
+    });
+    const linkBankData = await linkBankRes.json();
+    const bankBalRes = await fetch(`${baseUrl}/api/superapp/upi/bank-accounts/${linkBankData.account?.id}/balance`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const addBenRes = await fetch(`${baseUrl}/api/superapp/beneficiaries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({ name: 'Lakshmi Provisions', upi_id: 'lakshmi@tatitoupi' })
+    });
+    const simFailSendRes = await fetch(`${baseUrl}/api/superapp/upi/send`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({
+        recipient_name: 'Test Fail Merchant',
+        recipient_vpa: 'fail@tatitoupi',
+        amount: 100,
+        simulate_failure: true
+      })
+    });
+    const simFailData = await simFailSendRes.json();
+    const pipedGasBillRes = await fetch(`${baseUrl}/api/payments/bills/fetch`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({ category: 'piped_gas', account_identifier: 'BG1029384' })
+    });
+    assert(
+      'Payments Super-App: Bank linking, sandbox balance check, beneficiary save, simulated failure & piped_gas BBPS work',
+      linkBankRes.status === 201 &&
+        bankBalRes.status === 200 &&
+        addBenRes.status === 201 &&
+        simFailSendRes.status === 400 &&
+        simFailData.transaction?.status === 'FAILED' &&
+        pipedGasBillRes.status === 200,
+      `Bank: ${linkBankRes.status}, Bal: ${bankBalRes.status}, Ben: ${addBenRes.status}, FailSim: ${simFailData.transaction?.status}, Gas: ${pipedGasBillRes.status}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 59: Scratch Cards, Coupons, Merchant Outlets & Support Ticket Reply
+    // -------------------------------------------------------------------------
+    const rwListRes = await fetch(`${baseUrl}/api/superapp/rewards`, {
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const rwListData = await rwListRes.json();
+    const firstCard = rwListData.scratchCards?.[0];
+    const scratchRes = await fetch(`${baseUrl}/api/superapp/rewards/scratch/${firstCard?.id}`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const outletRes = await fetch(`${baseUrl}/api/superapp/merchants/outlets`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({ outlet_name: 'Kadapa Highway Kiosk', city: 'Kadapa' })
+    });
+    const supListRes = await fetch(`${baseUrl}/api/superapp/support`, {
+      headers: { 'Authorization': `Bearer ${customerToken}` }
+    });
+    const supListData = await supListRes.json();
+    const tktId = supListData.tickets?.[0]?.id;
+    const replyRes = await fetch(`${baseUrl}/api/superapp/support/tickets/${tktId}/reply`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${customerToken}`
+      },
+      body: JSON.stringify({ message: 'Sharing NPCI UTR for settlement check.' })
+    });
+    assert(
+      'Services Super-App: Scratch cards reveal, merchant outlets CRUD & support ticket live reply verified',
+      scratchRes.status === 200 && outletRes.status === 201 && replyRes.status === 201,
+      `Scratch: ${scratchRes.status}, Outlet: ${outletRes.status}, Reply: ${replyRes.status}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 60: Admin Monitors (Payments/Risk/Support/Offers) & OpenAPI / Swagger Docs
+    // -------------------------------------------------------------------------
+    const monRes = await fetch(`${baseUrl}/api/admin/payments-monitor`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    const riskMonRes = await fetch(`${baseUrl}/api/admin/risk-alerts`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    const supAdmRes = await fetch(`${baseUrl}/api/admin/support-tickets`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    const offersAdmRes = await fetch(`${baseUrl}/api/admin/offers-summary`, {
+      headers: { 'Authorization': `Bearer ${adminToken}` }
+    });
+    const openApiRes = await fetch(`${baseUrl}/api/openapi.json`);
+    const openApiData = await openApiRes.json();
+    const swaggerHtmlRes = await fetch(`${baseUrl}/api/docs`);
+    assert(
+      'Admin Governance & Swagger Docs: Payments monitor, risk alerts, support queue, offers summary & OpenAPI /api/docs verified',
+      monRes.status === 200 &&
+        riskMonRes.status === 200 &&
+        supAdmRes.status === 200 &&
+        offersAdmRes.status === 200 &&
+        openApiRes.status === 200 &&
+        Boolean(openApiData.openapi) &&
+        swaggerHtmlRes.status === 200,
+      `Mon: ${monRes.status}, Risk: ${riskMonRes.status}, OpenAPI: ${openApiRes.status}, Docs: ${swaggerHtmlRes.status}`
+    );
+
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     console.log('📡 In-process test server closed.\n');

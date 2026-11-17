@@ -3,6 +3,7 @@ import type { Request, Response } from 'express';
 import { dbRepository, logAudit } from '../../database/db.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { isLivePartnerConfigured } from '../../integrations/index.ts';
+import { broadcastRealtimeNotification } from '../services/realtime.ts';
 
 const router = Router();
 
@@ -36,17 +37,20 @@ router.post('/bills/fetch', (req: Request, res: Response) => {
   let amount = 1420;
   if (category === 'electricity') amount = 850 + (hash % 2200);
   else if (category === 'water') amount = 180 + (hash % 380);
-  else if (category === 'gas') amount = 950 + (hash % 120);
+  else if (category === 'gas' || category === 'lpg_gas') amount = 950 + (hash % 120);
+  else if (category === 'piped_gas') amount = 640 + (hash % 750);
   else if (category === 'mobile' || category === 'mobile_prepaid') amount = [299, 349, 479, 666, 839][hash % 5];
   else if (category === 'mobile_postpaid') amount = 599 + (hash % 800);
   else if (category === 'dth') amount = [250, 399, 499, 650][hash % 4];
   else if (category === 'fastag') amount = [500, 1000, 1500, 2000][hash % 4];
   else if (category === 'broadband') amount = [589, 825, 1179][hash % 3];
+  else if (category === 'landline') amount = [499, 699, 999][hash % 3];
   else if (category === 'credit_card') amount = 4250 + (hash % 15000);
   else if (category === 'insurance_premium') amount = 4850 + (hash % 6500);
   else if (category === 'rent') amount = 8500 + (hash % 9000);
   else if (category === 'education_fees') amount = 12500 + (hash % 15000);
   else if (category === 'municipal_tax') amount = 1850 + (hash % 2400);
+  else if (category === 'subscriptions') amount = [199, 299, 499, 999][hash % 4];
 
   const now = new Date();
   const billDate = new Date(now.getTime() - 7 * 86400000).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
@@ -87,7 +91,6 @@ router.post('/bills/pay', requireAuth, async (req: AuthenticatedRequest, res: Re
       req.body.idempotencyKey
     ) as string | undefined;
 
-    // Idempotency: Return existing payment if replay detected
     if (idempotencyKey) {
       const existingPayment = await dbRepository.payments.findByIdempotencyKey(idempotencyKey);
       if (existingPayment) {
@@ -112,10 +115,8 @@ router.post('/bills/pay', requireAuth, async (req: AuthenticatedRequest, res: Re
       return res.status(400).json({ error: 'Bad Request', detail: 'category and account_identifier are required.' });
     }
 
-    // Verify whether live payment provider is configured
     const isLive = isLivePartnerConfigured(process.env.PAYMENT_GATEWAY_SECRET);
 
-    // Safe failure handling: Check for simulated or requested failure
     const simulateFailure = req.body.simulate_failure === true || req.headers['x-simulate-failure'] === 'true';
     if (simulateFailure) {
       return res.status(400).json({
@@ -128,7 +129,6 @@ router.post('/bills/pay', requireAuth, async (req: AuthenticatedRequest, res: Re
 
     const payStatus = isLive ? 'SUCCESS' : 'DEMO_SUCCESS';
 
-    // Execute atomic wallet deduction and payment recording in a database transaction
     const result = await dbRepository.payments.executeAtomicWalletPayment({
       userId: req.user!.userId,
       amount: amt,
@@ -151,6 +151,13 @@ router.post('/bills/pay', requireAuth, async (req: AuthenticatedRequest, res: Re
       title: 'Bill Payment Completed',
       message: `₹${amt.toLocaleString('en-IN')} paid for ${operator || 'utility'}. Ref: ${result.payment.payment_ref}`,
       category: 'general'
+    });
+    broadcastRealtimeNotification(req.user!.userId, {
+      title: 'Bill Payment Completed',
+      message: `₹${amt.toLocaleString('en-IN')} paid for ${operator || 'utility'} (${result.payment.payment_ref})`,
+      category: 'payments',
+      reference: result.payment.payment_ref,
+      amount: amt
     });
 
     logAudit(req.user!.userId, 'PAY_BILL', 'payments', result.payment.payment_ref, {

@@ -1,4 +1,5 @@
 import type { Request, Response, NextFunction } from 'express';
+import crypto from 'crypto';
 import jwt from 'jsonwebtoken';
 import bcrypt from 'bcryptjs';
 import { dbRepository } from '../../database/db.ts';
@@ -39,7 +40,7 @@ export function generateToken(user: { id: number; email: string; role: string; f
     role: user.role as any,
     fullName: user.full_name
   };
-  return jwt.sign(payload, getJwtSecret(), { expiresIn: JWT_EXPIRES_IN });
+  return jwt.sign(payload, getJwtSecret(), { expiresIn: JWT_EXPIRES_IN, jwtid: crypto.randomUUID() });
 }
 
 export async function hashPassword(plainText: string): Promise<string> {

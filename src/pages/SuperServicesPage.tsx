@@ -4,7 +4,7 @@ import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import {
   Gift, PieChart as PieIcon, Shield, HeartPulse, Coins, Plane, Store,
-  HelpCircle, CheckCircle2, AlertCircle, Users, Plus, Award
+  HelpCircle, CheckCircle2, AlertCircle, Sparkles, Download, MessageSquare, ChevronDown
 } from 'lucide-react';
 
 const formatINR = (n: number) => '₹' + Math.round(Number(n || 0)).toLocaleString('en-IN');
@@ -47,10 +47,14 @@ export const SuperServicesPage: React.FC = () => {
   const [merchCat, setMerchCat] = useState('Retail & Kirana Supermarket');
   const [merchGstin, setMerchGstin] = useState('37AABCR9102F1Z8');
 
-  const [ticketCat, setTicketCat] = useState('Payment Dispute');
+  const [ticketCat, setTicketCat] = useState('Payment Complaint');
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketDesc, setTicketDesc] = useState('');
   const [ticketRef, setTicketRef] = useState('');
+  const [replyTextByTicket, setReplyTextByTicket] = useState<Record<string, string>>({});
+  const [openFaqId, setOpenFaqId] = useState<string | null>('faq-1');
+  const [outletName, setOutletName] = useState('');
+  const [outletCity, setOutletCity] = useState('Kadapa');
 
   const loadData = async () => {
     try {
@@ -252,6 +256,81 @@ export const SuperServicesPage: React.FC = () => {
     }
   };
 
+  const handleScratchCard = async (id: string) => {
+    try {
+      const res = await api.scratchRewardCard(id);
+      setNotice({
+        type: 'success',
+        text: `Scratch card revealed: ${res.card.title} (${res.card.reward_type === 'cashback' ? `₹${res.card.reward_value} cashback` : `${res.card.reward_value} points`})!`
+      });
+      await loadData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleApplyCoupon = async (code: string) => {
+    try {
+      const res = await api.applyPromoCoupon(code);
+      setNotice({ type: 'success', text: res.message });
+      await loadData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleCreateOutlet = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!outletName) return;
+    try {
+      const res = await api.createMerchantOutlet({ outlet_name: outletName, city: outletCity });
+      setOutletName('');
+      setNotice({ type: 'success', text: `Outlet ${res.outlet.outlet_code} created with QR VPA ${res.outlet.outlet_vpa}.` });
+      await loadData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleMerchantRefund = async (txRef: string) => {
+    try {
+      await api.approveMerchantRefund(txRef);
+      setNotice({ type: 'success', text: `Merchant refund approved for ${txRef} in sandbox.` });
+      await loadData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleDownloadMerchantCsv = async () => {
+    try {
+      const csv = await api.downloadMerchantSettlementCsv();
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `Tatito_Merchant_Settlement_${new Date().toISOString().split('T')[0]}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
+  const handleTicketReply = async (ticketId: string) => {
+    const msg = replyTextByTicket[ticketId];
+    if (!msg || !msg.trim()) return;
+    try {
+      await api.replySupportTicket(ticketId, msg.trim());
+      setReplyTextByTicket((prev) => ({ ...prev, [ticketId]: '' }));
+      setNotice({ type: 'success', text: 'Reply sent to Tatito Support Desk.' });
+      await loadData();
+    } catch (err: any) {
+      setNotice({ type: 'error', text: err.message });
+    }
+  };
+
   const tabs = [
     { id: 'rewards', label: 'Rewards & Referrals', icon: Gift },
     { id: 'expenses', label: 'Expenses & Split Bills', icon: PieIcon },
@@ -353,6 +432,67 @@ export const SuperServicesPage: React.FC = () => {
                 {rewards?.referralCode || 'TATITO-KDP-2026'}
               </div>
               <div className="text-xs text-[var(--mut)] mt-1">Earn 250 pts per verified friend</div>
+            </div>
+          </div>
+
+          {/* Scratch Cards & Promo Coupons */}
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+            <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
+              <h2 className="text-base font-bold text-[var(--ink)] m-0 flex items-center gap-2">
+                <Sparkles className="w-4 h-4 text-[var(--lt)]" /> Interactive Scratch Cards
+              </h2>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                {(rewards?.scratchCards || []).map((sc: any) => (
+                  <div
+                    key={sc.id}
+                    className={`p-4 rounded-xl border text-center space-y-2 ${
+                      sc.is_scratched
+                        ? 'bg-[var(--bg)] border-[var(--line)]'
+                        : 'bg-[var(--ac)] text-[var(--ai)] border-transparent'
+                    }`}
+                  >
+                    <div className="text-[11px] font-mono opacity-80">{sc.code}</div>
+                    <div className="text-xs font-bold leading-snug">{sc.title}</div>
+                    {sc.is_scratched ? (
+                      <div className="text-sm font-extrabold font-tabular text-[var(--lt)]">
+                        Won {sc.reward_type === 'cashback' ? `₹${sc.reward_value}` : `${sc.reward_value} pts`}
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleScratchCard(sc.id)}
+                        className="w-full py-1.5 px-2 rounded-lg bg-[var(--ac2)] text-[#2a1d00] font-bold text-xs cursor-pointer"
+                      >
+                        Scratch &amp; Reveal
+                      </button>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
+              <h2 className="text-base font-bold text-[var(--ink)] m-0">Partner Promo Coupons</h2>
+              {(rewards?.coupons || []).map((cp: any) => (
+                <div key={cp.id} className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] flex items-center justify-between gap-3 text-xs">
+                  <div>
+                    <div className="font-bold text-[var(--ink)]">{cp.title}</div>
+                    <div className="text-[var(--mut)] font-mono">Code: {cp.code} · Min ₹{cp.min_spend} · Valid till {cp.valid_until}</div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={cp.applied}
+                    onClick={() => handleApplyCoupon(cp.code)}
+                    className={`px-3 py-1.5 rounded-lg font-semibold cursor-pointer whitespace-nowrap ${
+                      cp.applied
+                        ? 'bg-emerald-600/15 text-emerald-600 dark:text-emerald-400 cursor-default'
+                        : 'bg-[var(--ac)] text-[var(--ai)]'
+                    }`}
+                  >
+                    {cp.applied ? 'Activated' : 'Activate'}
+                  </button>
+                </div>
+              ))}
             </div>
           </div>
 
@@ -890,7 +1030,16 @@ export const SuperServicesPage: React.FC = () => {
           </div>
 
           <div className="lg:col-span-7 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
-            <h2 className="text-lg font-bold text-[var(--ink)] m-0">Merchant Sales &amp; Settlement Summary</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-lg font-bold text-[var(--ink)] m-0">Merchant Sales, Outlets &amp; Settlement Report</h2>
+              <button
+                type="button"
+                onClick={handleDownloadMerchantCsv}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--ac)] text-[var(--ai)] text-xs font-semibold cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" /> Settlement CSV
+              </button>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)]">
                 <div className="text-xs text-[var(--mut)]">Today&apos;s QR Collections</div>
@@ -906,18 +1055,63 @@ export const SuperServicesPage: React.FC = () => {
               </div>
             </div>
 
-            <div className="space-y-2">
+            {/* Store Outlets */}
+            <div className="space-y-2 pt-2 border-t border-[var(--line)]">
+              <div className="text-xs font-bold text-[var(--ink)]">Store Outlets &amp; Separate QR VPAs</div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                {(merchant?.outlets || []).map((o: any) => (
+                  <div key={o.id} className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] text-xs">
+                    <div className="font-bold text-[var(--ink)]">{o.outlet_name} ({o.city})</div>
+                    <div className="font-mono text-[var(--lt)] text-[11px]">{o.outlet_vpa}</div>
+                    <div className="text-[var(--mut)] font-tabular mt-0.5">
+                      Code: {o.outlet_code} · Today: {formatINR(o.today_sales)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+              <form onSubmit={handleCreateOutlet} className="flex flex-col sm:flex-row gap-2 pt-1 text-xs">
+                <input
+                  type="text"
+                  placeholder="New Store Counter Name"
+                  value={outletName}
+                  onChange={(e) => setOutletName(e.target.value)}
+                  className="flex-1 px-3 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)]"
+                />
+                <input
+                  type="text"
+                  placeholder="City"
+                  value={outletCity}
+                  onChange={(e) => setOutletCity(e.target.value)}
+                  className="sm:w-32 px-3 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)]"
+                />
+                <button type="submit" className="px-3.5 py-1.5 rounded-lg bg-[var(--ac2)] text-[#2a1d00] font-semibold cursor-pointer">
+                  + Add Outlet QR
+                </button>
+              </form>
+            </div>
+
+            <div className="space-y-2 pt-2 border-t border-[var(--line)]">
+              <div className="text-xs font-bold text-[var(--ink)]">Recent Merchant QR Transactions &amp; Refund Queue</div>
               {(merchant?.transactions || []).map((m: any) => (
                 <div
                   key={m.id}
-                  className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] flex items-center justify-between text-xs"
+                  className="p-3 rounded-xl bg-[var(--bg)] border border-[var(--line)] flex items-center justify-between gap-2 text-xs"
                 >
                   <div>
                     <div className="font-bold text-[var(--ink)]">{m.customer_name} ({m.customer_vpa})</div>
                     <div className="font-mono text-[var(--mut)]">{m.transaction_ref} · {m.settlement_status}</div>
                   </div>
-                  <div className="text-right font-bold font-tabular text-[var(--ink)]">
-                    {formatINR(m.amount)}
+                  <div className="text-right flex items-center gap-2">
+                    <span className="font-bold font-tabular text-[var(--ink)]">{formatINR(m.amount)}</span>
+                    {m.refund_requested && (
+                      <button
+                        type="button"
+                        onClick={() => handleMerchantRefund(m.transaction_ref)}
+                        className="px-2.5 py-1 rounded bg-amber-600 text-white font-semibold text-[11px] cursor-pointer"
+                      >
+                        Approve Refund
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -926,83 +1120,144 @@ export const SuperServicesPage: React.FC = () => {
         </div>
       )}
 
-      {/* 8. CUSTOMER SUPPORT & DISPUTE CENTER */}
+      {/* 8. CUSTOMER SUPPORT, CHAT REPLIES, FAQs & DISPUTE CENTER */}
       {activeTab === 'support' && (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          <div className="lg:col-span-6 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
-            <h2 className="text-lg font-bold text-[var(--ink)] m-0">Raise Support Ticket or Payment Dispute</h2>
-            <form onSubmit={handleCreateTicket} className="space-y-3">
-              <label className="block text-xs text-[var(--mut)]">
-                Issue Category
-                <select
-                  value={ticketCat}
-                  onChange={(e) => setTicketCat(e.target.value)}
-                  className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+        <div className="space-y-5">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+            <div className="lg:col-span-5 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-4">
+              <h2 className="text-lg font-bold text-[var(--ink)] m-0">Raise Support Ticket or Complaint</h2>
+              <form onSubmit={handleCreateTicket} className="space-y-3">
+                <label className="block text-xs text-[var(--mut)]">
+                  Complaint Category
+                  <select
+                    value={ticketCat}
+                    onChange={(e) => setTicketCat(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                  >
+                    <option>Payment Complaint</option>
+                    <option>Refund Complaint</option>
+                    <option>Bank Transfer Complaint</option>
+                    <option>KYC &amp; Document Help</option>
+                    <option>Loan Application Support</option>
+                  </select>
+                </label>
+                <label className="block text-xs text-[var(--mut)]">
+                  Transaction / Application Reference (Optional)
+                  <input
+                    type="text"
+                    placeholder="e.g. UPI-DEMO-98412041"
+                    value={ticketRef}
+                    onChange={(e) => setTicketRef(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm font-mono"
+                  />
+                </label>
+                <label className="block text-xs text-[var(--mut)]">
+                  Subject
+                  <input
+                    type="text"
+                    required
+                    placeholder="Brief summary of your issue"
+                    value={ticketSubject}
+                    onChange={(e) => setTicketSubject(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                  />
+                </label>
+                <label className="block text-xs text-[var(--mut)]">
+                  Description
+                  <textarea
+                    rows={3}
+                    required
+                    placeholder="Provide details so our Kadapa support desk can assist..."
+                    value={ticketDesc}
+                    onChange={(e) => setTicketDesc(e.target.value)}
+                    className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
+                  />
+                </label>
+                <button
+                  type="submit"
+                  className="w-full py-2.5 px-4 rounded-[10px] bg-[var(--ac)] text-[var(--ai)] font-semibold text-sm cursor-pointer"
                 >
-                  <option>Payment Dispute</option>
-                  <option>Refund Request</option>
-                  <option>Loan Application Support</option>
-                  <option>KYC &amp; Document Help</option>
-                </select>
-              </label>
-              <label className="block text-xs text-[var(--mut)]">
-                Transaction / Application Reference (Optional)
-                <input
-                  type="text"
-                  placeholder="e.g. UPI-DEMO-98412041"
-                  value={ticketRef}
-                  onChange={(e) => setTicketRef(e.target.value)}
-                  className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm font-mono"
-                />
-              </label>
-              <label className="block text-xs text-[var(--mut)]">
-                Subject
-                <input
-                  type="text"
-                  required
-                  placeholder="Brief summary of your issue"
-                  value={ticketSubject}
-                  onChange={(e) => setTicketSubject(e.target.value)}
-                  className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
-                />
-              </label>
-              <label className="block text-xs text-[var(--mut)]">
-                Description
-                <textarea
-                  rows={3}
-                  required
-                  placeholder="Provide details so our Kadapa support desk can assist..."
-                  value={ticketDesc}
-                  onChange={(e) => setTicketDesc(e.target.value)}
-                  className="w-full mt-1 px-3 py-2 rounded-[10px] border border-[var(--line)] bg-[var(--bg)] text-[var(--ink)] text-sm"
-                />
-              </label>
-              <button
-                type="submit"
-                className="w-full py-2.5 px-4 rounded-[10px] bg-[var(--ac)] text-[var(--ai)] font-semibold text-sm cursor-pointer"
-              >
-                Submit Support Ticket
-              </button>
-            </form>
+                  Submit Support Ticket
+                </button>
+              </form>
+            </div>
+
+            <div className="lg:col-span-7 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
+              <h2 className="text-lg font-bold text-[var(--ink)] m-0 flex items-center gap-2">
+                <MessageSquare className="w-4 h-4 text-[var(--lt)]" /> Live Support Tickets &amp; Chat Thread
+              </h2>
+              {(support?.tickets || []).map((t: any) => (
+                <div key={t.id} className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)] space-y-2 text-xs">
+                  <div className="flex justify-between items-center">
+                    <span className="font-mono font-bold text-[var(--lt)]">{t.ticket_no} · {t.category}</span>
+                    <span className="font-bold text-[var(--ink)]">{t.status}</span>
+                  </div>
+                  <div className="font-semibold text-[var(--ink)]">{t.subject}</div>
+
+                  {/* Conversation Messages */}
+                  <div className="space-y-1.5 pt-1 border-t border-[var(--line)]">
+                    {(t.messages || [{ id: 'init', sender_role: 'customer', sender_name: 'You', message: t.description }]).map((msg: any) => (
+                      <div
+                        key={msg.id}
+                        className={`p-2 rounded-lg text-[11px] ${
+                          msg.sender_role === 'agent'
+                            ? 'bg-emerald-500/10 border border-emerald-500/20 text-[var(--ink)]'
+                            : 'bg-[var(--card)] border border-[var(--line)] text-[var(--mut)]'
+                        }`}
+                      >
+                        <span className="font-bold text-[var(--ink)]">{msg.sender_name}: </span>
+                        <span>{msg.message}</span>
+                      </div>
+                    ))}
+                  </div>
+
+                  {/* Quick Reply */}
+                  <div className="flex gap-2 pt-1">
+                    <input
+                      type="text"
+                      placeholder="Write a reply to support..."
+                      value={replyTextByTicket[t.id] || ''}
+                      onChange={(e) => setReplyTextByTicket((prev) => ({ ...prev, [t.id]: e.target.value }))}
+                      className="flex-1 px-2.5 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--card)] text-[var(--ink)] text-xs"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => handleTicketReply(t.id)}
+                      className="px-3 py-1.5 rounded-lg bg-[var(--ac)] text-[var(--ai)] font-semibold cursor-pointer"
+                    >
+                      Send
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
 
-          <div className="lg:col-span-6 bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
-            <h2 className="text-lg font-bold text-[var(--ink)] m-0">My Support Tickets &amp; Disputes</h2>
-            {(support?.tickets || []).map((t: any) => (
-              <div key={t.id} className="p-3.5 rounded-xl bg-[var(--bg)] border border-[var(--line)] space-y-1.5 text-xs">
-                <div className="flex justify-between items-center">
-                  <span className="font-mono font-bold text-[var(--lt)]">{t.ticket_no} · {t.category}</span>
-                  <span className="font-bold text-[var(--ink)]">{t.status}</span>
-                </div>
-                <div className="font-semibold text-[var(--ink)]">{t.subject}</div>
-                <p className="text-[var(--mut)] m-0">{t.description}</p>
-                {t.resolution_note && (
-                  <div className="text-[11px] text-[var(--lt)] pt-1">
-                    Resolution: {t.resolution_note}
+          {/* Help Center FAQs */}
+          <div className="bg-[var(--card)] border border-[var(--line)] rounded-[16px] p-5 space-y-3">
+            <h2 className="text-base font-bold text-[var(--ink)] m-0">Help Center &amp; Security FAQs</h2>
+            <div className="space-y-2">
+              {(support?.faqs || []).map((f: any) => {
+                const isOpen = openFaqId === f.id;
+                return (
+                  <div key={f.id} className="rounded-xl bg-[var(--bg)] border border-[var(--line)] overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => setOpenFaqId(isOpen ? null : f.id)}
+                      className="w-full p-3.5 text-left flex items-center justify-between text-xs sm:text-sm font-semibold text-[var(--ink)] cursor-pointer"
+                    >
+                      <span>{f.q}</span>
+                      <ChevronDown className={`w-4 h-4 text-[var(--mut)] transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+                    </button>
+                    {isOpen && (
+                      <div className="px-3.5 pb-3.5 text-xs text-[var(--mut)] leading-relaxed">
+                        {f.a}
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            ))}
+                );
+              })}
+            </div>
           </div>
         </div>
       )}

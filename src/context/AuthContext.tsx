@@ -10,6 +10,7 @@ interface AuthContextType {
   isLoading: boolean;
   login: (email: string, password?: string) => Promise<User>;
   mockOtpLogin: (email: string, otp: string, role?: UserRole) => Promise<User>;
+  mobileOtpLogin: (mobile: string, otp: string, fullName?: string) => Promise<User>;
   quickLogin: (targetRole: UserRole) => Promise<User>;
   register: (data: any) => Promise<User>;
   logout: () => Promise<void>;
@@ -90,15 +91,23 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return res.user;
   };
 
-  const mockOtpLogin = async (email: string, otp: string, desiredRole: UserRole = 'customer'): Promise<User> => {
-    // Label clearly as simulated development mock OTP authentication
+  const mockOtpLogin = async (email: string, otp: string, _desiredRole: UserRole = 'customer'): Promise<User> => {
     if (!otp || otp.length < 4) {
       throw new Error('Please enter a 4 or 6-digit mock OTP (e.g. 1234 or 9999).');
     }
-    // Attempt login with pre-configured password for recognized test emails or default password
     const preset = Object.values(PRESET_ACCOUNTS).find(p => p.email.toLowerCase() === email.toLowerCase());
     const pass = preset ? preset.password : 'Password@123';
     return await login(email, pass);
+  };
+
+  const mobileOtpLogin = async (mobile: string, otp: string, fullName?: string): Promise<User> => {
+    const res = await api.loginWithOtp({ mobile, otp, full_name: fullName });
+    if (res.access_token) {
+      setAuthToken(res.access_token);
+      setTokenState(res.access_token);
+    }
+    setUser(res.user);
+    return res.user;
   };
 
   const quickLogin = async (targetRole: UserRole): Promise<User> => {
@@ -140,6 +149,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         isLoading,
         login,
         mockOtpLogin,
+        mobileOtpLogin,
         quickLogin,
         register,
         logout,

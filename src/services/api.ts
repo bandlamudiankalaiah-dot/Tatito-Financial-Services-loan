@@ -58,6 +58,18 @@ export const api = {
     apiRequest('/auth/login', { method: 'POST', body: JSON.stringify(credentials) }),
   register: (data: any) => 
     apiRequest('/auth/register', { method: 'POST', body: JSON.stringify(data) }),
+  requestMobileOtp: (mobile: string) =>
+    apiRequest('/auth/request-otp', { method: 'POST', body: JSON.stringify({ mobile }) }),
+  loginWithOtp: (data: { mobile: string; otp: string; full_name?: string }) =>
+    apiRequest('/auth/login-otp', { method: 'POST', body: JSON.stringify(data) }),
+  changePassword: (data: { current_password: string; new_password: string }) =>
+    apiRequest('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
+  getSessions: () =>
+    apiRequest('/auth/sessions'),
+  revokeSession: (id: string) =>
+    apiRequest(`/auth/sessions/${id}`, { method: 'DELETE' }),
+  getLoginHistory: () =>
+    apiRequest('/auth/login-history'),
   getMe: () => 
     apiRequest('/auth/me'),
   logout: () => 
@@ -69,11 +81,17 @@ export const api = {
   verifyOtp: (data: { identifier: string; otp: string }) =>
     apiRequest('/auth/verify-otp', { method: 'POST', body: JSON.stringify(data) }),
 
-  // User, Profile & Wallet
+  // User, Profile, Security Settings & Wallet
   getProfile: () => 
     apiRequest('/users/profile'),
   updateProfile: (data: any) => 
     apiRequest('/users/profile', { method: 'PUT', body: JSON.stringify(data) }),
+  getUserSettings: () =>
+    apiRequest('/users/settings'),
+  updateUserSettings: (data: any) =>
+    apiRequest('/users/settings', { method: 'PUT', body: JSON.stringify(data) }),
+  requestAccountAction: (data: { action: 'deactivate' | 'request_deletion'; reason?: string }) =>
+    apiRequest('/users/account-action', { method: 'POST', body: JSON.stringify(data) }),
   depositWallet: (amount: number) => 
     apiRequest('/users/deposit', { method: 'POST', body: JSON.stringify({ amount }) }),
   getWallet: () =>
@@ -188,14 +206,40 @@ export const api = {
     apiRequest('/admin/audit-logs'),
   downloadReportsCsv: () => 
     apiRequest('/admin/reports/csv'),
+  getAdminPaymentsMonitor: () =>
+    apiRequest('/admin/payments-monitor'),
+  getAdminRiskAlerts: () =>
+    apiRequest('/admin/risk-alerts'),
+  getAdminSupportTickets: () =>
+    apiRequest('/admin/support-tickets'),
+  updateAdminSupportTicket: (id: string, data: { status: string; resolution_note?: string }) =>
+    apiRequest(`/admin/support-tickets/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
+  getAdminOffersSummary: () =>
+    apiRequest('/admin/offers-summary'),
 
-  // Super-App 2.0 Modules (UPI, QR, Rewards, AutoPay, Expenses, Credit, Insurance, Gold, Travel, Merchant, Support)
+  // Super-App 2.0 Modules
   getUpiOverview: () =>
     apiRequest('/superapp/upi/overview'),
-  sendUpiMoney: (data: { recipient_name?: string; recipient_vpa: string; amount: number; note?: string; direction?: string; payment_source?: string }) =>
+  sendUpiMoney: (data: { recipient_name?: string; recipient_vpa: string; amount: number; note?: string; direction?: string; payment_source?: string; simulate_failure?: boolean; simulate_pending?: boolean }) =>
     apiRequest('/superapp/upi/send', { method: 'POST', body: JSON.stringify(data) }),
   requestUpiMoney: (data: { payer_name?: string; payer_vpa: string; amount: number; note?: string }) =>
     apiRequest('/superapp/upi/request', { method: 'POST', body: JSON.stringify(data) }),
+  respondPaymentRequest: (id: string, action: 'APPROVE' | 'DECLINE') =>
+    apiRequest(`/superapp/upi/requests/${id}/respond`, { method: 'POST', body: JSON.stringify({ action }) }),
+  linkBankAccount: (data: { bank_name: string; account_number: string; ifsc: string; account_type?: string }) =>
+    apiRequest('/superapp/upi/bank-accounts', { method: 'POST', body: JSON.stringify(data) }),
+  setPrimaryBankAccount: (id: string) =>
+    apiRequest(`/superapp/upi/bank-accounts/${id}/primary`, { method: 'PATCH' }),
+  unlinkBankAccount: (id: string) =>
+    apiRequest(`/superapp/upi/bank-accounts/${id}`, { method: 'DELETE' }),
+  checkBankBalance: (id: string) =>
+    apiRequest(`/superapp/upi/bank-accounts/${id}/balance`, { method: 'POST' }),
+  getBeneficiaries: () =>
+    apiRequest('/superapp/beneficiaries'),
+  saveBeneficiary: (data: { name: string; vpa?: string; mobile?: string; nickname?: string }) =>
+    apiRequest('/superapp/beneficiaries', { method: 'POST', body: JSON.stringify(data) }),
+  deleteBeneficiary: (id: string) =>
+    apiRequest(`/superapp/beneficiaries/${id}`, { method: 'DELETE' }),
   generateDynamicQr: (data: { amount?: number; note?: string; qr_type?: string }) =>
     apiRequest('/superapp/upi/qr/generate', { method: 'POST', body: JSON.stringify(data) }),
   requestUpiRefund: (data: { transaction_ref: string; reason?: string }) =>
@@ -203,6 +247,10 @@ export const api = {
 
   getRewards: () =>
     apiRequest('/superapp/rewards'),
+  scratchRewardCard: (id: string) =>
+    apiRequest(`/superapp/rewards/scratch/${id}`, { method: 'POST' }),
+  applyPromoCoupon: (code: string) =>
+    apiRequest('/superapp/rewards/apply-coupon', { method: 'POST', body: JSON.stringify({ code }) }),
   redeemReward: (data: { voucher_id?: string; points_cost: number; value?: number; title?: string }) =>
     apiRequest('/superapp/rewards/redeem', { method: 'POST', body: JSON.stringify(data) }),
   createRewardCampaign: (data: any) =>
@@ -248,11 +296,19 @@ export const api = {
     apiRequest('/superapp/merchants'),
   registerMerchant: (data: any) =>
     apiRequest('/superapp/merchants/register', { method: 'POST', body: JSON.stringify(data) }),
+  createMerchantOutlet: (data: { outlet_name: string; city: string }) =>
+    apiRequest('/superapp/merchants/outlets', { method: 'POST', body: JSON.stringify(data) }),
+  approveMerchantRefund: (transaction_ref: string) =>
+    apiRequest('/superapp/merchants/refund', { method: 'POST', body: JSON.stringify({ transaction_ref }) }),
+  downloadMerchantSettlementCsv: () =>
+    apiRequest('/superapp/merchants/settlement-report'),
 
   getSupportTickets: () =>
     apiRequest('/superapp/support'),
   createSupportTicket: (data: { category: string; subject: string; description: string; transaction_ref?: string }) =>
     apiRequest('/superapp/support/tickets', { method: 'POST', body: JSON.stringify(data) }),
+  replySupportTicket: (id: string, message: string) =>
+    apiRequest(`/superapp/support/tickets/${id}/reply`, { method: 'POST', body: JSON.stringify({ message }) }),
   updateSupportTicket: (id: string, data: { status: string; resolution_note?: string }) =>
     apiRequest(`/superapp/support/tickets/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   smartSearch: (q: string) =>
@@ -266,4 +322,5 @@ export const api = {
   requestLiveConnect: (data: { full_name: string; phone: string; topic?: string; preferred_channel?: string }) =>
     apiRequest('/live/connect-request', { method: 'POST', body: JSON.stringify(data) }),
 };
+
 

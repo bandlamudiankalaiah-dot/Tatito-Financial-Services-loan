@@ -2,6 +2,8 @@ import { Router } from 'express';
 import type { Response } from 'express';
 import { dbRepository, logAudit } from '../../database/db.ts';
 import { requireAuth, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { getUserSettings, superStore } from '../services/superStore.ts';
+import { broadcastRealtimeNotification } from '../services/realtime.ts';
 
 const router = Router();
 
@@ -72,6 +74,54 @@ router.put('/profile', requireAuth, async (req: AuthenticatedRequest, res: Respo
   }
 });
 
+// GET /api/users/settings
+router.get('/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  return res.json({
+    settings: getUserSettings(req.user!.userId),
+    security_guarantee: 'Tatito never collects or stores UPI PINs, banking passwords, or card CVVs.'
+  });
+});
+
+// PUT /api/users/settings
+router.put('/settings', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const current = getUserSettings(req.user!.userId);
+  const { preferred_language, push_alerts, email_alerts, sms_alerts, biometric_lock_enabled, mask_balances_by_default } = req.body;
+  if (preferred_language && ['English', 'Telugu', 'Hindi'].includes(preferred_language)) {
+    current.preferred_language = preferred_language;
+  }
+  if (typeof push_alerts === 'boolean') current.push_alerts = push_alerts;
+  if (typeof email_alerts === 'boolean') current.email_alerts = email_alerts;
+  if (typeof sms_alerts === 'boolean') current.sms_alerts = sms_alerts;
+  if (typeof biometric_lock_enabled === 'boolean') current.biometric_lock_enabled = biometric_lock_enabled;
+  if (typeof mask_balances_by_default === 'boolean') current.mask_balances_by_default = mask_balances_by_default;
+
+  logAudit(req.user!.userId, 'UPDATE_SETTINGS', 'security_settings', String(req.user!.userId), req.body);
+  return res.json({ status: 'SETTINGS_UPDATED', settings: current });
+});
+
+// POST /api/users/account-action (Deactivate or request deletion)
+router.post('/account-action', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const { action, reason } = req.body;
+  const userId = req.user!.userId;
+  if (action === 'request_deletion') {
+    const settings = getUserSettings(userId);
+    settings.deletion_requested = true;
+    logAudit(userId, 'ACCOUNT_DELETION_REQUESTED', 'users', String(userId), { reason: reason || 'User requested' });
+    return res.json({
+      status: 'DELETION_REQUEST_RECORDED',
+      message: 'Account deletion request logged for RBI/NBFC statutory 7-day cooling-off verification.'
+    });
+  }
+  if (action === 'deactivate') {
+    logAudit(userId, 'ACCOUNT_DEACTIVATE_REQUESTED', 'users', String(userId), { reason: reason || 'Temporary self-lock' });
+    return res.json({
+      status: 'DEACTIVATION_SCHEDULED',
+      message: 'Self-deactivation request recorded. Contact Kadapa branch desk to re-enable access.'
+    });
+  }
+  return res.status(400).json({ error: 'Invalid Action', detail: 'Supported actions: request_deletion, deactivate' });
+});
+
 // POST /api/users/deposit (Simulated wallet top-up)
 router.post('/deposit', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
@@ -114,6 +164,13 @@ router.post('/deposit', requireAuth, async (req: AuthenticatedRequest, res: Resp
       message: `₹${amt.toLocaleString('en-IN')} deposited into wallet. Reference: ${paymentRef}`,
       category: 'investments'
     });
+    broadcastRealtimeNotification(user.id, {
+      title: 'Wallet Funded',
+      message: `₹${amt.toLocaleString('en-IN')} deposited (${paymentRef})`,
+      category: 'wallet',
+      reference: paymentRef,
+      amount: amt
+    });
 
     logAudit(user.id, 'WALLET_DEPOSIT', 'payments', paymentRef, { amount: amt });
 
@@ -137,12 +194,26 @@ router.get('/wallet', requireAuth, async (req: AuthenticatedRequest, res: Respon
     if (!user) return res.status(404).json({ error: 'User not found' });
     const transactions = await dbRepository.wallet.getTransactions(user.id);
     const payments = await dbRepository.payments.getByUser(user.id);
+    const kyc = await dbRepository.kyc.getByUserId(user.id);
+    const isFullKyc = Array.isArray(kyc) && kyc.length >= 2;
+    const todaySpent = transactions
+      .filter((t: any) => t.transaction_type === 'debit')
+      .slice(0, 5)
+      .reduce((acc: number, t: any) => acc + Number(t.amount || 0), 0);
 
     return res.json({
       user_id: user.id,
       wallet_balance: parseFloat(user.wallet_balance || 0),
       currency: 'INR',
       is_sandbox: true,
+      limits: {
+        kyc_tier: isFullKyc ? 'FULL_KYC_SANDBOX' : 'MIN_KYC_SANDBOX',
+        per_txn_limit: isFullKyc ? 100000 : 10000,
+        daily_limit: isFullKyc ? 200000 : 20000,
+        monthly_limit: isFullKyc ? 1000000 : 100000,
+        used_recent: todaySpent,
+        rbi_ppi_notice: 'Simulated PPI escrow limits shown for demonstration only.'
+      },
       transactions,
       recent_payments: payments.slice(0, 10),
       compliance_notice: 'SANDBOX WALLET LEDGER: Simulated NBFC internal escrow & payment gateway.'
@@ -205,6 +276,14 @@ router.post('/wallet/add-money', requireAuth, async (req: AuthenticatedRequest, 
       status: 'DEMO_SUCCESS'
     });
 
+    broadcastRealtimeNotification(user.id, {
+      title: 'Wallet Top-Up Credited',
+      message: `₹${amt.toLocaleString('en-IN')} added via ${String(mode).toUpperCase()}`,
+      category: 'wallet',
+      reference: refId,
+      amount: amt
+    });
+
     logAudit(user.id, 'WALLET_ADD_MONEY', 'wallet_transactions', refId, { amount: amt, mode });
 
     return res.status(201).json({
@@ -254,6 +333,14 @@ router.post('/wallet/withdraw', requireAuth, async (req: AuthenticatedRequest, r
       balance_after: newBalance,
       description: `IMPS Settlement to ${bankAccount} [SANDBOX]`,
       reference_id: refId
+    });
+
+    broadcastRealtimeNotification(user.id, {
+      title: 'Wallet Withdrawal Initiated',
+      message: `₹${amt.toLocaleString('en-IN')} transferred to ${bankAccount}`,
+      category: 'wallet',
+      reference: refId,
+      amount: amt
     });
 
     logAudit(user.id, 'WALLET_WITHDRAW', 'wallet_transactions', refId, { amount: amt, bankAccount });

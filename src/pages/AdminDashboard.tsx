@@ -3,8 +3,7 @@ import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { AdminDashboardStats, LoanApplication, AuditLogItem } from '../types';
 import { 
-  Building, Users, FileText, Download, CheckCircle2, 
-  XCircle, Sliders, ShieldAlert, Clock, RefreshCw, AlertCircle 
+  Download, CheckCircle2, ShieldAlert, Activity, Gift, HeadphonesIcon
 } from 'lucide-react';
 
 export const AdminDashboard: React.FC = () => {
@@ -14,24 +13,51 @@ export const AdminDashboard: React.FC = () => {
   const [usersList, setUsersList] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
   const [products, setProducts] = useState<any[]>([]);
-  const [activeTab, setActiveTab] = useState<'loans' | 'users' | 'products' | 'audit'>('loans');
+  const [paymentsMonitor, setPaymentsMonitor] = useState<{ summary: any; transactions: any[] } | null>(null);
+  const [riskAlerts, setRiskAlerts] = useState<any[]>([]);
+  const [supportTickets, setSupportTickets] = useState<any[]>([]);
+  const [offersSummary, setOffersSummary] = useState<any | null>(null);
+  const [resolutionNotes, setResolutionNotes] = useState<Record<string, string>>({});
+
+  const [activeTab, setActiveTab] = useState<
+    'loans' | 'users' | 'products' | 'audit' | 'payments' | 'risk' | 'support' | 'offers'
+  >('loans');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [notice, setNotice] = useState<string>('');
 
   const loadAdminData = async () => {
     try {
-      const [statsData, loansData, usersData, logsData, prodsData] = await Promise.all([
+      const [
+        statsRes,
+        loansRes,
+        usersRes,
+        logsRes,
+        prodsRes,
+        payMonRes,
+        riskRes,
+        supRes,
+        offersRes,
+      ] = await Promise.allSettled([
         api.getAdminStats(),
         api.getAdminLoans(statusFilter === 'all' ? undefined : statusFilter),
         api.getAdminUsers(),
         api.getAuditLogs(),
         api.getProducts(),
+        api.getAdminPaymentsMonitor(),
+        api.getAdminRiskAlerts(),
+        api.getAdminSupportTickets(),
+        api.getAdminOffersSummary(),
       ]);
-      setStats(statsData);
-      if (Array.isArray(loansData)) setLoans(loansData);
-      if (Array.isArray(usersData)) setUsersList(usersData);
-      if (Array.isArray(logsData)) setAuditLogs(logsData);
-      if (Array.isArray(prodsData)) setProducts(prodsData);
+
+      if (statsRes.status === 'fulfilled') setStats(statsRes.value);
+      if (loansRes.status === 'fulfilled' && Array.isArray(loansRes.value)) setLoans(loansRes.value);
+      if (usersRes.status === 'fulfilled' && Array.isArray(usersRes.value)) setUsersList(usersRes.value);
+      if (logsRes.status === 'fulfilled' && Array.isArray(logsRes.value)) setAuditLogs(logsRes.value);
+      if (prodsRes.status === 'fulfilled' && Array.isArray(prodsRes.value)) setProducts(prodsRes.value);
+      if (payMonRes.status === 'fulfilled') setPaymentsMonitor(payMonRes.value);
+      if (riskRes.status === 'fulfilled' && Array.isArray(riskRes.value?.alerts)) setRiskAlerts(riskRes.value.alerts);
+      if (supRes.status === 'fulfilled' && Array.isArray(supRes.value?.tickets)) setSupportTickets(supRes.value.tickets);
+      if (offersRes.status === 'fulfilled') setOffersSummary(offersRes.value);
     } catch (err) {
       console.error(err);
     }
@@ -75,6 +101,18 @@ export const AdminDashboard: React.FC = () => {
       setTimeout(() => setNotice(''), 3000);
     } catch (err: any) {
       setNotice(err.message || 'Failed to update loan status');
+    }
+  };
+
+  const handleUpdateTicketStatus = async (ticketId: string, status: string) => {
+    try {
+      const note = resolutionNotes[ticketId] || `Marked ${status} by ${user?.full_name || 'Admin'}`;
+      await api.updateAdminSupportTicket(ticketId, { status, resolution_note: note });
+      setNotice(`Support ticket updated to ${status}.`);
+      await loadAdminData();
+      setTimeout(() => setNotice(''), 2500);
+    } catch (err: any) {
+      setNotice(err.message || 'Failed to update support ticket');
     }
   };
 
@@ -156,31 +194,55 @@ export const AdminDashboard: React.FC = () => {
         </div>
       </div>
 
-      {/* Navigation Tabs (Buttons allowed under frontend-design skill) */}
-      <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
+      {/* Navigation Tabs */}
+      <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg self-start">
         <button
           onClick={() => setActiveTab('loans')}
-          className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'loans' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'loans' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
         >
-          Loan Applications Queue ({loans.length})
+          Loan Queue ({loans.length})
+        </button>
+        <button
+          onClick={() => setActiveTab('payments')}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'payments' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+        >
+          Transactions Monitor ({paymentsMonitor?.transactions?.length || 0})
+        </button>
+        <button
+          onClick={() => setActiveTab('risk')}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'risk' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+        >
+          Fraud &amp; Risk ({riskAlerts.length})
+        </button>
+        <button
+          onClick={() => setActiveTab('support')}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'support' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+        >
+          Support Queue ({supportTickets.length})
+        </button>
+        <button
+          onClick={() => setActiveTab('offers')}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'offers' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+        >
+          Offers &amp; Rewards
         </button>
         <button
           onClick={() => setActiveTab('users')}
-          className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'users' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'users' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
         >
-          User &amp; Role Management ({usersList.length})
+          Users &amp; Roles ({usersList.length})
         </button>
         <button
           onClick={() => setActiveTab('products')}
-          className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'products' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'products' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
         >
-          Demo Interest Rates ({products.length})
+          Rates ({products.length})
         </button>
         <button
           onClick={() => setActiveTab('audit')}
-          className={`px-4 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'audit' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
+          className={`px-3.5 py-1.5 text-xs font-medium rounded-md transition-colors ${activeTab === 'audit' ? 'bg-white text-slate-900 shadow-sm font-bold' : 'text-slate-600 hover:text-slate-900'}`}
         >
-          Security Audit Trail ({auditLogs.length})
+          Audit Trail ({auditLogs.length})
         </button>
       </div>
 
@@ -239,10 +301,10 @@ export const AdminDashboard: React.FC = () => {
                     <td className="py-3 px-3">
                       <span className={`font-bold uppercase tracking-wider text-[11px] ${
                         app.status === 'approved' || app.status === 'sanctioned' || app.status === 'disbursed'
-                          ? 'text-emerald-700'
+                          ? 'text-emerald-700 dark:text-emerald-400'
                           : app.status === 'rejected'
-                          ? 'text-rose-700'
-                          : 'text-blue-700'
+                          ? 'text-rose-700 dark:text-rose-400'
+                          : 'text-blue-700 dark:text-blue-400'
                       }`}>
                         {app.status.replace('_', ' ')}
                       </span>
@@ -291,6 +353,208 @@ export const AdminDashboard: React.FC = () => {
                 ))}
               </tbody>
             </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: TRANSACTIONS MONITOR */}
+      {activeTab === 'payments' && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div>
+              <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
+                <Activity className="w-5 h-5 text-teal-600" />
+                Unified UPI &amp; BBPS Transactions Monitor
+              </h2>
+              <p className="text-xs text-slate-500">Live settlement ledger view. Confidential UPI PINs, OTPs, and passwords are never logged or shown.</p>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 sm:grid-cols-5 gap-3 text-xs">
+            <div className="p-3 bg-slate-50 rounded-xl border border-slate-200">
+              <div className="text-slate-500">Total Count</div>
+              <div className="text-lg font-bold text-slate-900 font-tabular">{paymentsMonitor?.summary?.total_transactions || 0}</div>
+            </div>
+            <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200">
+              <div className="text-emerald-700">Successful</div>
+              <div className="text-lg font-bold text-emerald-900 font-tabular">{paymentsMonitor?.summary?.successful_count || 0}</div>
+            </div>
+            <div className="p-3 bg-amber-50 rounded-xl border border-amber-200">
+              <div className="text-amber-700">Pending</div>
+              <div className="text-lg font-bold text-amber-900 font-tabular">{paymentsMonitor?.summary?.pending_count || 0}</div>
+            </div>
+            <div className="p-3 bg-rose-50 rounded-xl border border-rose-200">
+              <div className="text-rose-700">Failed / Declined</div>
+              <div className="text-lg font-bold text-rose-900 font-tabular">{paymentsMonitor?.summary?.failed_count || 0}</div>
+            </div>
+            <div className="p-3 bg-teal-50 rounded-xl border border-teal-200">
+              <div className="text-teal-800">Settled Volume</div>
+              <div className="text-lg font-bold text-teal-900 font-tabular">{formatINR(paymentsMonitor?.summary?.total_settled_volume || 0)}</div>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead className="bg-slate-50 text-slate-500 font-semibold border-b border-slate-100">
+                <tr>
+                  <th className="py-2.5 px-3">Ref ID</th>
+                  <th className="py-2.5 px-3">Channel</th>
+                  <th className="py-2.5 px-3">Counterparty / Operator</th>
+                  <th className="py-2.5 px-3 text-right">Amount</th>
+                  <th className="py-2.5 px-3">Status</th>
+                  <th className="py-2.5 px-3">Refund</th>
+                  <th className="py-2.5 px-3">Timestamp</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-tabular text-slate-700">
+                {(paymentsMonitor?.transactions || []).map((t) => (
+                  <tr key={t.id} className="hover:bg-slate-50/50">
+                    <td className="py-2.5 px-3 font-mono font-bold text-slate-900">{t.ref}</td>
+                    <td className="py-2.5 px-3 font-mono uppercase">{t.channel}</td>
+                    <td className="py-2.5 px-3">{t.party}</td>
+                    <td className="py-2.5 px-3 text-right font-bold text-slate-900">{formatINR(t.amount)}</td>
+                    <td className="py-2.5 px-3 font-mono font-semibold">{t.status}</td>
+                    <td className="py-2.5 px-3 font-mono text-[11px]">{t.refund_status}</td>
+                    <td className="py-2.5 px-3 text-slate-400 font-mono text-[11px]">
+                      {new Date(t.created_at).toLocaleString('en-IN')}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* TAB: FRAUD & RISK ALERTS */}
+      {activeTab === 'risk' && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-4 shadow-sm">
+          <div className="flex items-center gap-2">
+            <ShieldAlert className="w-5 h-5 text-amber-600" />
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">Automated Fraud &amp; Velocity Risk Alerts</h2>
+              <p className="text-xs text-slate-500">Flags high-value transfers (&ge; ₹25,000), gateway declines, and refund disputes in real time.</p>
+            </div>
+          </div>
+
+          <div className="space-y-3 text-xs">
+            {riskAlerts.map((alert) => (
+              <div key={alert.id} className="p-4 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                      alert.severity === 'HIGH'
+                        ? 'bg-rose-50 text-rose-700 border border-rose-200'
+                        : alert.severity === 'MEDIUM'
+                        ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                        : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                    }`}>
+                      {alert.severity}
+                    </span>
+                    <span className="font-mono font-bold text-slate-900">{alert.rule}</span>
+                    <span className="font-mono text-slate-400">#{alert.reference}</span>
+                  </div>
+                  <p className="text-slate-700">{alert.description}</p>
+                </div>
+                <span className="font-mono text-[11px] font-bold text-teal-700 shrink-0">{alert.status}</span>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: SUPPORT TICKETS QUEUE */}
+      {activeTab === 'support' && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-4 shadow-sm">
+          <div className="flex items-center gap-2">
+            <HeadphonesIcon className="w-5 h-5 text-teal-600" />
+            <div>
+              <h2 className="text-lg font-bold text-slate-900">Customer Dispute &amp; Grievance Queue</h2>
+              <p className="text-xs text-slate-500">Respond to customer UPI disputes, loan queries, and wallet tickets with real-time WebSocket updates.</p>
+            </div>
+          </div>
+
+          <div className="space-y-4 text-xs">
+            {supportTickets.map((tkt) => (
+              <div key={tkt.id} className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <span className="font-mono font-bold text-slate-900">{tkt.ticket_no}</span> ·{' '}
+                    <span className="font-bold text-slate-800">{tkt.subject}</span>
+                    <div className="text-[11px] text-slate-500 mt-0.5">Category: {tkt.category} · Priority: {tkt.priority}</div>
+                  </div>
+                  <span className="px-2.5 py-0.5 rounded-full font-mono text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200 self-start">
+                    {tkt.status}
+                  </span>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    placeholder="Add official Kadapa desk resolution note..."
+                    value={resolutionNotes[tkt.id] || ''}
+                    onChange={(e) => setResolutionNotes({ ...resolutionNotes, [tkt.id]: e.target.value })}
+                    className="flex-1 px-3 py-1.5 border border-slate-200 rounded-lg bg-white text-xs"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateTicketStatus(tkt.id, 'IN_PROGRESS')}
+                    className="px-3 py-1.5 bg-slate-200 hover:bg-slate-300 text-slate-900 font-semibold rounded-lg"
+                  >
+                    Mark In Progress
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleUpdateTicketStatus(tkt.id, 'RESOLVED')}
+                    className="px-3 py-1.5 bg-teal-600 hover:bg-teal-700 text-white font-bold rounded-lg"
+                  >
+                    Resolve Ticket
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* TAB: OFFERS & REWARDS SUMMARY */}
+      {activeTab === 'offers' && (
+        <div className="bg-white rounded-2xl border border-slate-200 p-6 sm:p-8 space-y-5 shadow-sm">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Gift className="w-5 h-5 text-teal-600" />
+              <div>
+                <h2 className="text-lg font-bold text-slate-900">Rewards, Cashback Campaigns &amp; Promo Coupons</h2>
+                <p className="text-xs text-slate-500">Govern active loyalty rules and voucher inventories transparently.</p>
+              </div>
+            </div>
+            <div className="text-right text-xs">
+              <div className="text-slate-500">Customer Reward Points Pool</div>
+              <div className="text-lg font-bold font-tabular text-teal-700">{(offersSummary?.total_points_circulating || 0).toLocaleString('en-IN')} pts</div>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+            {(offersSummary?.campaigns || []).map((c: any) => (
+              <div key={c.id} className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                <div className="flex justify-between font-bold text-slate-900">
+                  <span>{c.title}</span>
+                  <span className="text-teal-700 font-mono">{c.code}</span>
+                </div>
+                <p className="text-slate-600">{c.terms}</p>
+                <div className="text-[11px] text-slate-400">Cashback: {c.reward_text || `₹${c.cashback}`} · Expires {c.valid_until || c.expires_at}</div>
+              </div>
+            ))}
+            {(offersSummary?.coupons || []).map((cp: any) => (
+              <div key={cp.id} className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                <div className="flex justify-between font-bold text-slate-900">
+                  <span>{cp.brand} — {cp.title}</span>
+                  <span className="font-mono text-teal-700">{cp.code}</span>
+                </div>
+                <div className="text-slate-600">Discount: {cp.discount_text} · Min Txn: ₹{cp.min_spend}</div>
+                <div className="text-[11px] text-slate-400">Status: {cp.claimed ? 'Claimed in Sandbox' : 'Active Offer'}</div>
+              </div>
+            ))}
           </div>
         </div>
       )}

@@ -739,6 +739,17 @@ export const dbRepository = {
       }
       return relationalDB.users.find(u => u.email.toLowerCase() === cleanEmail) || null;
     },
+    async findByPhone(phone: string) {
+      checkDatabaseAccess();
+      const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
+      if (!cleanPhone) return null;
+      if (postgresConnected) {
+        const res = await dbQuery('SELECT * FROM users WHERE RIGHT(REGEXP_REPLACE(phone, \'\\D\', \'\', \'g\'), 10) = $1 LIMIT 1', [cleanPhone]);
+        if (res.rows.length > 0) return res.rows[0];
+        return null;
+      }
+      return relationalDB.users.find(u => String(u.phone || '').replace(/\D/g, '').slice(-10) === cleanPhone) || null;
+    },
     async findById(id: number) {
       checkDatabaseAccess();
       if (postgresConnected) {

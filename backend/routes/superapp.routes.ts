@@ -3,436 +3,12 @@ import type { Request, Response } from 'express';
 import { dbRepository, relationalDB, logAudit } from '../../database/db.ts';
 import { requireAuth, requireRole, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { marketDataAdapter } from '../../integrations/index.ts';
+import { superStore } from '../services/superStore.ts';
+import { broadcastRealtimeNotification } from '../services/realtime.ts';
 
 const router = Router();
 
-// In-memory / fallback state for Super-App 2.0 modules (persisted across session and seeded with realistic Kadapa & AP demo records)
-interface SuperAppStore {
-  linkedAccounts: any[];
-  upiTransactions: any[];
-  paymentRequests: any[];
-  qrCodes: any[];
-  rewards: {
-    points: number;
-    lifetimeCashback: number;
-    referralCode: string;
-    history: any[];
-    campaigns: any[];
-    vouchers: any[];
-    referrals: any[];
-  };
-  mandates: any[];
-  expenses: {
-    monthlyIncome: number;
-    items: any[];
-    budgets: any[];
-    savingsGoals: any[];
-    groups: any[];
-  };
-  insuranceProducts: any[];
-  insurancePolicies: any[];
-  goldVault: {
-    liveRatePerGram24K: number;
-    gramsHeld: number;
-    monthlySipAmount: number;
-    transactions: any[];
-  };
-  travelRoutes: any[];
-  travelBookings: any[];
-  merchantProfile: any;
-  merchantTransactions: any[];
-  supportTickets: any[];
-}
-
-const superStore: SuperAppStore = {
-  linkedAccounts: [
-    {
-      id: 'acc-1',
-      bank_name: 'State Bank of India (Kadapa Main)',
-      masked_account: '•••• •••• 4821',
-      ifsc: 'SBIN0000830',
-      upi_vpa: 'ramesh@tatitoupi',
-      account_type: 'Savings Account',
-      is_primary: true,
-      balance_check_mode: 'SANDBOX_SIMULATED',
-      simulated_bank_balance: 68450
-    },
-    {
-      id: 'acc-2',
-      bank_name: 'Union Bank of India (Trunk Road AP)',
-      masked_account: '•••• •••• 9104',
-      ifsc: 'UBIN0802411',
-      upi_vpa: 'ramesh.ub@tatitoupi',
-      account_type: 'Savings Account',
-      is_primary: false,
-      balance_check_mode: 'SANDBOX_SIMULATED',
-      simulated_bank_balance: 32100
-    }
-  ],
-  upiTransactions: [
-    {
-      id: 'upi-101',
-      transaction_ref: 'UPI-DEMO-98412041',
-      direction: 'send',
-      counterparty_name: 'Sri Venkateswara Provision Store',
-      counterparty_vpa: 'svstore.kdp@tatitoupi',
-      amount: 640,
-      payment_mode: 'UPI_QR_SANDBOX',
-      status: 'DEMO_SUCCESS',
-      refund_status: 'NONE',
-      note: 'Monthly grocery supplies',
-      is_simulated: true,
-      created_at: '2026-11-09T14:20:00.000Z'
-    },
-    {
-      id: 'upi-102',
-      transaction_ref: 'UPI-DEMO-98411902',
-      direction: 'receive',
-      counterparty_name: 'Suresh Kumar Reddy',
-      counterparty_vpa: 'suresh.reddy@tatitoupi',
-      amount: 2500,
-      payment_mode: 'UPI_P2P_SANDBOX',
-      status: 'DEMO_SUCCESS',
-      refund_status: 'NONE',
-      note: 'Shared dinner & fuel split settlement',
-      is_simulated: true,
-      created_at: '2026-11-08T09:15:00.000Z'
-    },
-    {
-      id: 'upi-103',
-      transaction_ref: 'UPI-DEMO-98411588',
-      direction: 'self_transfer',
-      counterparty_name: 'Self Transfer (SBI ••4821 → UBI ••9104)',
-      counterparty_vpa: 'ramesh.ub@tatitoupi',
-      amount: 5000,
-      payment_mode: 'UPI_SELF_SANDBOX',
-      status: 'DEMO_SUCCESS',
-      refund_status: 'NONE',
-      note: 'Savings reserve transfer',
-      is_simulated: true,
-      created_at: '2026-11-05T17:40:00.000Z'
-    }
-  ],
-  paymentRequests: [
-    {
-      id: 'req-1',
-      payer_name: 'Kiran Naidu',
-      payer_vpa: 'kiran.naidu@tatitoupi',
-      amount: 1200,
-      note: 'Tirupati bus ticket share',
-      status: 'PENDING',
-      created_at: '2026-11-10T11:00:00.000Z'
-    }
-  ],
-  qrCodes: [
-    {
-      id: 'qr-static-customer',
-      qr_type: 'customer_static',
-      vpa: 'ramesh@tatitoupi',
-      payee_name: 'Ramesh Kumar',
-      amount: null,
-      reference_code: 'QR-CUST-KDP-89104',
-      payload_uri: 'upi://pay?pa=ramesh@tatitoupi&pn=Ramesh%20Kumar&cu=INR'
-    }
-  ],
-  rewards: {
-    points: 1450,
-    lifetimeCashback: 540,
-    referralCode: 'TATITO-KDP-2026',
-    history: [
-      { id: 'rw-1', type: 'cashback', title: 'APSPDCL Electricity Bill Cashback', points: 100, cashback: 50, status: 'CREDITED_DEMO', expiry: '2026-12-31', date: '2026-11-08' },
-      { id: 'rw-2', type: 'points_earned', title: 'On-Time Personal Loan EMI Bonus', points: 350, cashback: 0, status: 'CREDITED_DEMO', expiry: '2027-03-31', date: '2026-11-04' },
-      { id: 'rw-3', type: 'referral', title: 'Referral Bonus — Lakshmi Narayana Joined', points: 250, cashback: 100, status: 'CREDITED_DEMO', expiry: 'No Expiry', date: '2026-10-29' }
-    ],
-    campaigns: [
-      {
-        id: 'cmp-1',
-        code: 'POWER50',
-        title: 'Flat ₹50 Cashback on Electricity Bills',
-        category: 'Bills & Utilities',
-        rule: 'Min bill ₹800 on APSPDCL/TSSPDCL via Tatito Wallet or UPI Sandbox',
-        max_cashback: 50,
-        min_txn: 800,
-        valid_until: '2026-12-31',
-        terms: 'Applicable once per calendar month in sandbox mode. Subject to partner settlement.'
-      },
-      {
-        id: 'cmp-2',
-        code: 'SIPBOOST',
-        title: '500 Reward Points on First Direct Mutual Fund SIP',
-        category: 'Wealth & SIP',
-        rule: 'Start a monthly SIP of ₹1,000+ in any Index or Flexi-Cap fund',
-        max_cashback: 100,
-        min_txn: 1000,
-        valid_until: '2027-01-31',
-        terms: 'Points redeemable at 10 points = ₹1 sandbox wallet credit.'
-      },
-      {
-        id: 'cmp-3',
-        code: 'GOLDEXPRESS',
-        title: 'Zero Processing Fee Voucher on Hallmark Gold Loan',
-        category: 'Loans',
-        rule: 'Redeem 500 points for 100% processing fee waiver at Kadapa Branch',
-        max_cashback: 1500,
-        min_txn: 50000,
-        valid_until: '2026-12-15',
-        terms: 'Valid on physical gold verification at Trunk Road, Kadapa branch.'
-      }
-    ],
-    vouchers: [
-      { id: 'vch-1', brand: 'APSRTC Bus Pass Voucher', value: 150, points_cost: 600, code: 'TATITO-BUS-150', expiry: '2026-12-31' },
-      { id: 'vch-2', brand: 'Tatito Loan Processing Fee Waiver', value: 500, points_cost: 1000, code: 'TATITO-LOAN-500', expiry: '2027-01-31' },
-      { id: 'vch-3', brand: 'Instant Wallet Cashback ₹100', value: 100, points_cost: 800, code: 'WALLET-CASH-100', expiry: 'Immediate' }
-    ],
-    referrals: [
-      { id: 'ref-1', name: 'Lakshmi Narayana Rao', mobile: '98480•••12', status: 'KYC Completed (Demo)', reward: '250 pts + ₹100', date: '2026-10-29' },
-      { id: 'ref-2', name: 'Venkata Subbaiah', mobile: '94402•••89', status: 'Registered', reward: '250 pts pending first txn', date: '2026-11-06' }
-    ]
-  },
-  mandates: [
-    {
-      id: 'mnd-1',
-      mandate_ref: 'UMN-TATITO-882101',
-      biller_or_payee: 'Tatito Personal Loan EMI (TLN-KDP-2026-001)',
-      category: 'Loan EMI',
-      amount: 22100,
-      frequency: 'Monthly',
-      next_trigger_date: '2026-11-20',
-      status: 'ACTIVE',
-      consent_verified: true
-    },
-    {
-      id: 'mnd-2',
-      mandate_ref: 'UMN-TATITO-882102',
-      biller_or_payee: 'Nifty 50 Index Direct Plan — SIP',
-      category: 'Mutual Fund SIP',
-      amount: 5000,
-      frequency: 'Monthly',
-      next_trigger_date: '2026-11-15',
-      status: 'ACTIVE',
-      consent_verified: true
-    },
-    {
-      id: 'mnd-3',
-      mandate_ref: 'UMN-TATITO-882103',
-      biller_or_payee: 'APSPDCL Southern Power Electricity',
-      category: 'Utility Bill',
-      amount: 1450,
-      frequency: 'Monthly',
-      next_trigger_date: '2026-11-18',
-      status: 'ACTIVE',
-      consent_verified: true
-    },
-    {
-      id: 'mnd-4',
-      mandate_ref: 'UMN-TATITO-882104',
-      biller_or_payee: 'ACT Fibernet Broadband 150 Mbps',
-      category: 'Subscription / Broadband',
-      amount: 825,
-      frequency: 'Monthly',
-      next_trigger_date: '2026-11-25',
-      status: 'PAUSED',
-      consent_verified: true
-    }
-  ],
-  expenses: {
-    monthlyIncome: 85000,
-    items: [
-      { id: 'exp-1', title: 'Personal Loan Monthly EMI', category: 'Loan EMIs', amount: 22100, date: '2026-11-05', mode: 'Wallet Auto-Debit' },
-      { id: 'exp-2', title: 'Nifty 50 & Flexi-Cap SIPs', category: 'Investments & SIP', amount: 10000, date: '2026-11-05', mode: 'UPI AutoPay' },
-      { id: 'exp-3', title: 'Groceries & Household Provision', category: 'Food & Groceries', amount: 8400, date: '2026-11-07', mode: 'UPI Scan & Pay' },
-      { id: 'exp-4', title: 'APSPDCL Electricity & Indane Gas', category: 'Utilities & Bills', amount: 2390, date: '2026-11-08', mode: 'BBPS Bill Desk' },
-      { id: 'exp-5', title: 'Fuel & APSRTC Highway Transit', category: 'Travel & Fuel', amount: 4200, date: '2026-11-09', mode: 'FASTag & UPI' }
-    ],
-    budgets: [
-      { category: 'Loan EMIs', limit: 25000, spent: 22100 },
-      { category: 'Investments & SIP', limit: 15000, spent: 10000 },
-      { category: 'Food & Groceries', limit: 12000, spent: 8400 },
-      { category: 'Utilities & Bills', limit: 4500, spent: 2390 },
-      { category: 'Travel & Fuel', limit: 6000, spent: 4200 }
-    ],
-    savingsGoals: [
-      { id: 'goal-1', name: 'Family Emergency Reserve (6 Months)', target: 300000, current: 185000, deadline: '2027-06-30' },
-      { id: 'goal-2', name: '24K Digital Gold Festival Accumulation', target: 100000, current: 42500, deadline: '2027-01-15' }
-    ],
-    groups: [
-      {
-        id: 'grp-1',
-        name: 'Tirupati & Horsley Hills Weekend Trip',
-        members: ['Ramesh Kumar', 'Suresh Reddy', 'Kiran Naidu', 'Anil Varma'],
-        expenses: [
-          {
-            id: 'gexp-1',
-            title: 'Tempo Traveller & Toll FASTag',
-            total_amount: 4800,
-            paid_by: 'Ramesh Kumar',
-            split_type: 'EQUAL',
-            per_person: 1200,
-            status: 'OPEN',
-            created_at: '2026-11-09'
-          },
-          {
-            id: 'gexp-2',
-            title: 'Hill Resort Dinner & Stay',
-            total_amount: 6400,
-            paid_by: 'Suresh Reddy',
-            split_type: 'EQUAL',
-            per_person: 1600,
-            status: 'SETTLED',
-            created_at: '2026-11-10'
-          }
-        ]
-      }
-    ]
-  },
-  insuranceProducts: [
-    {
-      id: 'ins-1',
-      product_code: 'INS-HEALTH-CARE',
-      category: 'Health insurance',
-      plan_name: 'Tatito Family Floater Health Shield',
-      partner_insurer: 'Star Health & Allied Insurance (Partner Sandbox)',
-      sum_insured: 1000000,
-      annual_premium: 9450,
-      coverage_highlights: 'Cashless treatment at 140+ network hospitals across AP & Telangana · Zero room rent cap · Annual health checkup'
-    },
-    {
-      id: 'ins-2',
-      product_code: 'INS-LIFE-TERM',
-      category: 'Life insurance',
-      plan_name: 'Pure Term Life Protection Plan',
-      partner_insurer: 'HDFC Life / LIC Partner Sandbox',
-      sum_insured: 10000000,
-      annual_premium: 11200,
-      coverage_highlights: '₹1 Crore life cover till age 65 · Critical illness rider option · Tax benefit under Sec 80C'
-    },
-    {
-      id: 'ins-3',
-      product_code: 'INS-MOTOR-COMP',
-      category: 'Motor insurance',
-      plan_name: 'Zero-Dep Car & Two-Wheeler Cover',
-      partner_insurer: 'ICICI Lombard General Insurance Sandbox',
-      sum_insured: 650000,
-      annual_premium: 4850,
-      coverage_highlights: 'Instant policy issuance · Roadside assistance across NH-40 · Zero depreciation bumper-to-bumper'
-    },
-    {
-      id: 'ins-4',
-      product_code: 'INS-TRAVEL-SAFE',
-      category: 'Travel insurance',
-      plan_name: 'Domestic & International Trip Guard',
-      partner_insurer: 'Bajaj Allianz General Sandbox',
-      sum_insured: 500000,
-      annual_premium: 499,
-      coverage_highlights: 'Flight/train delay cover · Baggage loss protection · Emergency medical evacuation'
-    },
-    {
-      id: 'ins-5',
-      product_code: 'INS-ACCIDENT-PA',
-      category: 'Personal accident',
-      plan_name: '24x7 Personal Accident & Disability Cover',
-      partner_insurer: 'New India Assurance Sandbox',
-      sum_insured: 2500000,
-      annual_premium: 1250,
-      coverage_highlights: 'Accidental hospitalisation · Temporary total disability weekly payout · Worldwide coverage'
-    }
-  ],
-  insurancePolicies: [
-    {
-      id: 'pol-1',
-      policy_ref: 'POL-DEMO-KDP-7712',
-      product_code: 'INS-HEALTH-CARE',
-      plan_name: 'Tatito Family Floater Health Shield',
-      insured_name: 'Ramesh Kumar & Family',
-      sum_insured: 1000000,
-      annual_premium: 9450,
-      renewal_date: '2027-08-14',
-      status: 'SANDBOX_ACTIVE'
-    }
-  ],
-  goldVault: {
-    liveRatePerGram24K: 7680,
-    gramsHeld: 5.5338,
-    monthlySipAmount: 2000,
-    transactions: [
-      {
-        id: 'gld-1',
-        reference_no: 'GOLD-DEMO-44019',
-        tx_type: 'BUY',
-        grams: 3.2552,
-        rate_per_gram: 7680,
-        total_amount: 25000,
-        is_simulated: true,
-        created_at: '2026-10-15T10:30:00.000Z'
-      },
-      {
-        id: 'gld-2',
-        reference_no: 'GOLD-DEMO-44108',
-        tx_type: 'SIP',
-        grams: 2.2786,
-        rate_per_gram: 7680,
-        total_amount: 17500,
-        is_simulated: true,
-        created_at: '2026-11-01T09:00:00.000Z'
-      }
-    ]
-  },
-  travelRoutes: [
-    { id: 'trv-1', mode: 'Bus', operator: 'APSRTC Amaravati AC Sleeper', origin: 'Kadapa', destination: 'Hyderabad', departure: '21:30', fare: 890 },
-    { id: 'trv-2', mode: 'Bus', operator: 'APSRTC Indra AC', origin: 'Kadapa', destination: 'Vijayawada', departure: '22:00', fare: 760 },
-    { id: 'trv-3', mode: 'Train', operator: '12797 Venkatadri Express (3A)', origin: 'Kadapa (HX)', destination: 'Kacheguda (KCG)', departure: '20:10', fare: 940 },
-    { id: 'trv-4', mode: 'Flight', operator: 'IndiGo 6E-7214', origin: 'Kadapa (CDP)', destination: 'Chennai (MAA)', departure: '11:45', fare: 2850 },
-    { id: 'trv-5', mode: 'Flight', operator: 'IndiGo 6E-7192', origin: 'Kadapa (CDP)', destination: 'Bengaluru (BLR)', departure: '14:20', fare: 2690 },
-    { id: 'trv-6', mode: 'Hotel', operator: 'Haritha Grand Executive Stay', origin: 'Tirupati / Kadapa', destination: '2 Nights Deluxe AC', departure: 'Check-in 12:00', fare: 3400 }
-  ],
-  travelBookings: [
-    {
-      id: 'tbk-1',
-      pnr_reference: 'PNR-DEMO-88412',
-      mode: 'Bus',
-      operator_name: 'APSRTC Amaravati AC Sleeper',
-      origin: 'Kadapa',
-      destination: 'Hyderabad',
-      travel_date: '2026-11-22',
-      passengers: 2,
-      fare_amount: 1780,
-      status: 'CONFIRMED_DEMO',
-      created_at: '2026-11-09T18:00:00.000Z'
-    }
-  ],
-  merchantProfile: {
-    merchant_id: 'MERCH-KDP-1001',
-    business_name: 'Rayalaseema Agro & Retail Mart',
-    category: 'Retail & Kirana Supermarket',
-    merchant_vpa: 'rayalaseemamart@tatitoupi',
-    gstin: '37AABCR9102F1Z8',
-    settlement_bank: 'State Bank of India •••• 4821 (T+0 Instant Sandbox)',
-    kyc_status: 'SANDBOX_VERIFIED',
-    today_sales: 18450,
-    month_sales: 342800,
-    pending_settlement: 0
-  },
-  merchantTransactions: [
-    { id: 'mtx-1', transaction_ref: 'MQR-990124', customer_name: 'Subba Reddy', customer_vpa: 'subba@upi', amount: 1450, settlement_status: 'SETTLED_SANDBOX', refund_requested: false, created_at: '2026-11-11T09:10:00.000Z' },
-    { id: 'mtx-2', transaction_ref: 'MQR-990125', customer_name: 'Padmavathi Devi', customer_vpa: 'padma@upi', amount: 890, settlement_status: 'SETTLED_SANDBOX', refund_requested: false, created_at: '2026-11-11T10:25:00.000Z' },
-    { id: 'mtx-3', transaction_ref: 'MQR-990126', customer_name: 'Harish Babu', customer_vpa: 'harish@upi', amount: 3200, settlement_status: 'SETTLED_SANDBOX', refund_requested: true, created_at: '2026-11-10T19:45:00.000Z' }
-  ],
-  supportTickets: [
-    {
-      id: 'tkt-1',
-      ticket_no: 'TKT-KDP-5041',
-      category: 'Payment Dispute',
-      subject: 'BBPS Electricity bill receipt confirmation check',
-      description: 'Paid APSPDCL bill of ₹1,420 via wallet; requesting duplicate PDF voucher.',
-      transaction_ref: 'DEMO-BBPS-48291041',
-      status: 'RESOLVED',
-      resolution_note: 'Verified in sandbox ledger. Duplicate receipt attached to your account.',
-      created_at: '2026-11-07T11:30:00.000Z'
-    }
-  ]
-};
-
-// 1. UPI & QR PAYMENTS ENDPOINTS
+// 1. UPI, BANK LINKING, BENEFICIARIES & QR PAYMENTS ENDPOINTS
 router.get('/upi/overview', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   const user = await dbRepository.users.findById(req.user!.userId);
   return res.json({
@@ -441,15 +17,113 @@ router.get('/upi/overview', requireAuth, async (req: AuthenticatedRequest, res: 
     wallet_balance: user?.wallet_balance ?? 24850,
     primary_vpa: `${(user?.full_name || 'ramesh').toLowerCase().replace(/[^a-z0-9]/g, '')}@tatitoupi`,
     linked_accounts: superStore.linkedAccounts,
+    beneficiaries: superStore.beneficiaries,
     qr_codes: superStore.qrCodes,
     payment_requests: superStore.paymentRequests,
     transactions: superStore.upiTransactions
   });
 });
 
+// Bank Accounts CRUD + Sandbox Balance Check
+router.get('/upi/bank-accounts', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ linked_accounts: superStore.linkedAccounts });
+});
+
+router.post('/upi/bank-accounts', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { bank_name, account_number, ifsc, account_type } = req.body;
+  if (!bank_name || !account_number || !ifsc) {
+    return res.status(400).json({ error: 'Validation Error', detail: 'bank_name, account_number, and ifsc are required.' });
+  }
+  const cleanAcc = String(account_number).replace(/\s+/g, '');
+  const last4 = cleanAcc.slice(-4).padStart(4, '0');
+  const bankSlug = String(bank_name).toLowerCase().replace(/[^a-z]/g, '').slice(0, 6) || 'bank';
+  const vpa = `${(req.user!.fullName || 'user').toLowerCase().replace(/[^a-z0-9]/g, '').slice(0, 10)}.${bankSlug}@tatitoupi`;
+
+  const newAcc = {
+    id: `acc-${Date.now()}`,
+    bank_name: String(bank_name).trim(),
+    masked_account: `•••• •••• ${last4}`,
+    ifsc: String(ifsc).toUpperCase().trim(),
+    upi_vpa: vpa,
+    account_type: account_type || 'Savings Account',
+    is_primary: superStore.linkedAccounts.length === 0,
+    balance_check_mode: 'SANDBOX_SIMULATED',
+    simulated_bank_balance: 25000 + ((last4.charCodeAt(0) * 750) % 45000)
+  };
+  superStore.linkedAccounts.push(newAcc);
+  logAudit(req.user!.userId, 'LINK_BANK_ACCOUNT', 'bank_accounts', newAcc.id, { bank: newAcc.bank_name, ifsc: newAcc.ifsc });
+  return res.status(201).json({ status: 'BANK_LINKED_SANDBOX', is_simulated: true, account: newAcc });
+});
+
+router.patch('/upi/bank-accounts/:id/primary', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const found = superStore.linkedAccounts.find((a) => a.id === req.params.id);
+  if (!found) return res.status(404).json({ error: 'Bank account not found' });
+  superStore.linkedAccounts.forEach((a) => {
+    a.is_primary = a.id === req.params.id;
+  });
+  return res.json({ status: 'PRIMARY_UPDATED', linked_accounts: superStore.linkedAccounts });
+});
+
+router.delete('/upi/bank-accounts/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const idx = superStore.linkedAccounts.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Bank account not found' });
+  if (superStore.linkedAccounts.length <= 1) {
+    return res.status(400).json({ error: 'Cannot Remove', detail: 'At least one linked bank account must remain active.' });
+  }
+  const removed = superStore.linkedAccounts.splice(idx, 1)[0];
+  if (removed.is_primary && superStore.linkedAccounts[0]) {
+    superStore.linkedAccounts[0].is_primary = true;
+  }
+  return res.json({ status: 'BANK_UNLINKED', removed_id: req.params.id });
+});
+
+router.post('/upi/bank-accounts/:id/balance', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const found = superStore.linkedAccounts.find((a) => a.id === req.params.id);
+  if (!found) return res.status(404).json({ error: 'Bank account not found' });
+  return res.json({
+    account_id: found.id,
+    bank_name: found.bank_name,
+    masked_account: found.masked_account,
+    balance: found.simulated_bank_balance,
+    is_simulated: true,
+    checked_at: new Date().toISOString(),
+    disclaimer: 'SANDBOX BALANCE: Live bank balance enquiries run via NPCI UPI PIN Common Library.'
+  });
+});
+
+// Beneficiaries CRUD
+router.get('/beneficiaries', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  return res.json({ beneficiaries: superStore.beneficiaries });
+});
+
+router.post('/beneficiaries', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { name, vpa, upi_id, mobile, bank_masked, nickname } = req.body;
+  const resolvedVpa = vpa || upi_id;
+  if (!name || (!resolvedVpa && !mobile)) {
+    return res.status(400).json({ error: 'Validation Error', detail: 'Beneficiary name and UPI ID or mobile are required.' });
+  }
+  const item = {
+    id: `ben-${Date.now()}`,
+    name: String(name).trim(),
+    vpa: resolvedVpa ? String(resolvedVpa).trim() : `${String(mobile).slice(-10)}@tatitoupi`,
+    mobile: mobile ? String(mobile).trim() : '',
+    bank_masked: bank_masked || 'UPI Verified Handle',
+    nickname: nickname || 'Saved Payee'
+  };
+  superStore.beneficiaries.unshift(item);
+  return res.status(201).json({ status: 'BENEFICIARY_SAVED', beneficiary: item });
+});
+
+router.delete('/beneficiaries/:id', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const idx = superStore.beneficiaries.findIndex((b) => b.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Beneficiary not found' });
+  superStore.beneficiaries.splice(idx, 1);
+  return res.json({ status: 'BENEFICIARY_REMOVED', id: req.params.id });
+});
+
 router.post('/upi/send', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
   try {
-    const { recipient_name, recipient_vpa, amount, note, direction, payment_source } = req.body;
+    const { recipient_name, recipient_vpa, amount, note, direction, payment_source, simulate_failure, simulate_pending } = req.body;
     const amt = parseFloat(amount);
     if (isNaN(amt) || amt <= 0) {
       return res.status(400).json({ error: 'Invalid amount', detail: 'Transfer amount must be greater than ₹0.' });
@@ -458,9 +132,36 @@ router.post('/upi/send', requireAuth, async (req: AuthenticatedRequest, res: Res
       return res.status(400).json({ error: 'Missing recipient', detail: 'Please provide a recipient UPI ID, mobile number, or account.' });
     }
 
-    // Deduct from wallet if payment_source === 'wallet', else record simulated bank UPI debit
+    const txRef = `UPI-DEMO-${Date.now().toString().slice(-8)}`;
+
+    // Simulated payment failure mode (records FAILED attempt without touching wallet balance)
+    if (simulate_failure === true) {
+      const failedTx = {
+        id: `upi-${Date.now()}`,
+        transaction_ref: txRef,
+        direction: direction || 'send',
+        counterparty_name: recipient_name || recipient_vpa || 'UPI Recipient',
+        counterparty_vpa: recipient_vpa || 'failed@upi',
+        amount: amt,
+        payment_mode: payment_source === 'wallet' ? 'TATITO_WALLET_UPI' : 'UPI_BANK_SANDBOX',
+        status: 'FAILED',
+        refund_status: 'NOT_APPLICABLE',
+        note: note || 'Simulated PSP bank timeout / decline',
+        is_simulated: true,
+        created_at: new Date().toISOString()
+      };
+      superStore.upiTransactions.unshift(failedTx);
+      return res.status(400).json({
+        error: 'Simulated Payment Failure',
+        detail: 'Simulated UPI decline from remitter bank. Wallet balance was NOT debited.',
+        transaction: failedTx
+      });
+    }
+
+    const finalStatus = simulate_pending === true ? 'PENDING' : 'DEMO_SUCCESS';
+
     let updatedBalance: number | undefined;
-    if (payment_source === 'wallet') {
+    if (payment_source === 'wallet' && finalStatus === 'DEMO_SUCCESS') {
       const result = await dbRepository.payments.executeAtomicWalletPayment({
         userId: req.user!.userId,
         amount: amt,
@@ -468,7 +169,7 @@ router.post('/upi/send', requireAuth, async (req: AuthenticatedRequest, res: Res
         operator: recipient_name || recipient_vpa || 'UPI Recipient',
         accountIdentifier: recipient_vpa || 'SELF-TRANSFER',
         paymentMode: 'upi_wallet_sandbox',
-        status: 'DEMO_SUCCESS',
+        status: finalStatus,
         metaJson: { note, is_demo: true }
       });
       updatedBalance = result.newBalance;
@@ -477,7 +178,6 @@ router.post('/upi/send', requireAuth, async (req: AuthenticatedRequest, res: Res
       updatedBalance = user?.wallet_balance ?? 24850;
     }
 
-    const txRef = `UPI-DEMO-${Date.now().toString().slice(-8)}`;
     const newTx = {
       id: `upi-${Date.now()}`,
       transaction_ref: txRef,
@@ -486,7 +186,7 @@ router.post('/upi/send', requireAuth, async (req: AuthenticatedRequest, res: Res
       counterparty_vpa: recipient_vpa || 'ramesh.ub@tatitoupi',
       amount: amt,
       payment_mode: payment_source === 'wallet' ? 'TATITO_WALLET_UPI' : 'UPI_BANK_SANDBOX',
-      status: 'DEMO_SUCCESS',
+      status: finalStatus,
       refund_status: 'NONE',
       note: note || 'UPI Sandbox Transfer',
       is_simulated: true,
@@ -494,24 +194,32 @@ router.post('/upi/send', requireAuth, async (req: AuthenticatedRequest, res: Res
     };
     superStore.upiTransactions.unshift(newTx);
 
-    // Reward 10 points per UPI transfer
-    superStore.rewards.points += 10;
+    if (finalStatus === 'DEMO_SUCCESS') {
+      superStore.rewards.points += 10;
+    }
 
     await dbRepository.notifications.create({
       user_id: req.user!.userId,
-      title: 'UPI Sandbox Transfer Completed',
-      message: `₹${amt.toLocaleString('en-IN')} sent to ${newTx.counterparty_name} (${newTx.transaction_ref}).`,
+      title: finalStatus === 'PENDING' ? 'UPI Transfer Pending' : 'UPI Sandbox Transfer Completed',
+      message: `₹${amt.toLocaleString('en-IN')} to ${newTx.counterparty_name} (${newTx.transaction_ref}) — ${finalStatus}.`,
       category: 'general'
     });
+    broadcastRealtimeNotification(req.user!.userId, {
+      title: finalStatus === 'PENDING' ? 'UPI Payment Pending' : 'UPI Transfer Settled',
+      message: `₹${amt.toLocaleString('en-IN')} to ${newTx.counterparty_name} (${txRef})`,
+      category: 'payments',
+      reference: txRef,
+      amount: amt
+    });
 
-    logAudit(req.user!.userId, 'UPI_SEND_SANDBOX', 'payment_transactions', txRef, { amount: amt, recipient_vpa, isSimulated: true });
+    logAudit(req.user!.userId, 'UPI_SEND_SANDBOX', 'payment_transactions', txRef, { amount: amt, recipient_vpa, status: finalStatus });
 
     return res.status(201).json({
-      status: 'DEMO_SUCCESS',
+      status: finalStatus,
       is_simulated: true,
       transaction: newTx,
       wallet_balance: updatedBalance,
-      reward_points_earned: 10,
+      reward_points_earned: finalStatus === 'DEMO_SUCCESS' ? 10 : 0,
       disclaimer: 'SANDBOX TRANSACTION: Simulated UPI payment. No real NPCI bank clearing occurred.'
     });
   } catch (err: any) {
@@ -541,6 +249,48 @@ router.post('/upi/request', requireAuth, (req: AuthenticatedRequest, res: Respon
     is_simulated: true,
     request: reqItem
   });
+});
+
+// Respond to Collect / Payment Request (Approve or Decline)
+router.post('/upi/requests/:id/respond', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const reqItem = superStore.paymentRequests.find((r) => r.id === req.params.id);
+  if (!reqItem) return res.status(404).json({ error: 'Payment request not found' });
+  const action = String(req.body.action || 'APPROVE').toUpperCase();
+  if (action === 'DECLINE') {
+    reqItem.status = 'DECLINED';
+    return res.json({ status: 'DECLINED', request: reqItem });
+  }
+
+  try {
+    const result = await dbRepository.payments.executeAtomicWalletPayment({
+      userId: req.user!.userId,
+      amount: Number(reqItem.amount),
+      category: 'upi_collect',
+      operator: reqItem.payer_name,
+      accountIdentifier: reqItem.payer_vpa,
+      paymentMode: 'upi_collect_sandbox',
+      status: 'DEMO_SUCCESS'
+    });
+    reqItem.status = 'APPROVED_PAID_DEMO';
+    const txRef = result.payment.payment_ref;
+    superStore.upiTransactions.unshift({
+      id: `upi-${Date.now()}`,
+      transaction_ref: txRef,
+      direction: 'send',
+      counterparty_name: reqItem.payer_name,
+      counterparty_vpa: reqItem.payer_vpa,
+      amount: reqItem.amount,
+      payment_mode: 'UPI_COLLECT_SANDBOX',
+      status: 'DEMO_SUCCESS',
+      refund_status: 'NONE',
+      note: reqItem.note,
+      is_simulated: true,
+      created_at: new Date().toISOString()
+    });
+    return res.json({ status: 'APPROVED_PAID_DEMO', request: reqItem, wallet_balance: result.newBalance });
+  } catch (err: any) {
+    return res.status(err.statusCode || 400).json({ error: 'Approval Failed', detail: err.message });
+  }
 });
 
 router.post('/upi/qr/generate', requireAuth, (req: AuthenticatedRequest, res: Response) => {
@@ -574,13 +324,22 @@ router.post('/upi/refund', requireAuth, (req: AuthenticatedRequest, res: Respons
   const ticket = {
     id: `tkt-${Date.now()}`,
     ticket_no: `RFD-KDP-${Date.now().toString().slice(-4)}`,
-    category: 'Refund Request',
+    category: 'Refund Complaint',
     subject: `Refund requested for ${transaction_ref}`,
     description: reason || 'Customer initiated sandbox refund request.',
     transaction_ref,
     status: 'IN_PROGRESS',
     resolution_note: 'Queued for sandbox settlement reversal within 24 hours.',
-    created_at: new Date().toISOString()
+    created_at: new Date().toISOString(),
+    messages: [
+      {
+        id: `msg-${Date.now()}`,
+        sender_role: 'customer' as const,
+        sender_name: req.user!.fullName,
+        message: reason || `Refund requested for ${transaction_ref}`,
+        created_at: new Date().toISOString()
+      }
+    ]
   };
   superStore.supportTickets.unshift(ticket);
   return res.json({
@@ -591,11 +350,57 @@ router.post('/upi/refund', requireAuth, (req: AuthenticatedRequest, res: Respons
   });
 });
 
-// 2. REWARDS, CASHBACK & REFERRALS
+// 2. REWARDS, SCRATCH CARDS, COUPONS, CASHBACK & REFERRALS
 router.get('/rewards', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
   return res.json({
     is_simulated: true,
     ...superStore.rewards
+  });
+});
+
+router.post('/rewards/scratch/:id', requireAuth, async (req: AuthenticatedRequest, res: Response) => {
+  const card = superStore.rewards.scratchCards.find((c) => c.id === req.params.id);
+  if (!card) return res.status(404).json({ error: 'Scratch card not found' });
+  if (card.is_scratched) {
+    return res.json({ status: 'ALREADY_SCRATCHED', card, points: superStore.rewards.points, lifetimeCashback: superStore.rewards.lifetimeCashback });
+  }
+  card.is_scratched = true;
+  if (card.reward_type === 'points') {
+    superStore.rewards.points += Number(card.reward_value);
+  } else {
+    superStore.rewards.lifetimeCashback += Number(card.reward_value);
+  }
+  superStore.rewards.history.unshift({
+    id: `rw-${Date.now()}`,
+    type: card.reward_type === 'points' ? 'points_earned' : 'cashback',
+    title: `Scratch Card Revealed: ${card.title}`,
+    points: card.reward_type === 'points' ? card.reward_value : 0,
+    cashback: card.reward_type === 'cashback' ? card.reward_value : 0,
+    status: 'CREDITED_DEMO',
+    expiry: card.expires_at,
+    date: new Date().toISOString().slice(0, 10)
+  });
+
+  return res.json({
+    status: 'SCRATCHED_REVEALED_DEMO',
+    is_simulated: true,
+    card,
+    points_balance: superStore.rewards.points,
+    lifetime_cashback: superStore.rewards.lifetimeCashback
+  });
+});
+
+router.post('/rewards/apply-coupon', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const code = String(req.body.code || '').toUpperCase().trim();
+  const cpn = superStore.rewards.coupons.find((c) => c.code === code);
+  if (!cpn) {
+    return res.status(404).json({ error: 'Invalid Coupon', detail: `Coupon code '${code}' is not valid or has expired.` });
+  }
+  cpn.applied = true;
+  return res.json({
+    status: 'COUPON_APPLIED_DEMO',
+    coupon: cpn,
+    message: `Promo ${cpn.code} activated (₹${cpn.discount_amount} cashback on ₹${cpn.min_spend}+ spend).`
   });
 });
 
@@ -927,12 +732,21 @@ router.patch('/travel/bookings/:id/cancel', requireAuth, (req: AuthenticatedRequ
   return res.json({ status: 'CANCELLED_DEMO', is_simulated: true, booking: b });
 });
 
-// 9. MERCHANT SERVICES PORTAL
+// 9. MERCHANT SERVICES PORTAL + OUTLETS + SETTLEMENT CSV + REFUNDS
 router.get('/merchants', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
   return res.json({
     is_simulated: true,
     profile: superStore.merchantProfile,
-    transactions: superStore.merchantTransactions
+    outlets: superStore.merchantOutlets,
+    transactions: superStore.merchantTransactions,
+    daily_breakdown: [
+      { day: 'Mon', volume: 28400 },
+      { day: 'Tue', volume: 34200 },
+      { day: 'Wed', volume: 29800 },
+      { day: 'Thu', volume: 41500 },
+      { day: 'Fri', volume: 52100 },
+      { day: 'Today', volume: superStore.merchantProfile.today_sales }
+    ]
   });
 });
 
@@ -953,11 +767,53 @@ router.post('/merchants/register', requireAuth, (req: AuthenticatedRequest, res:
   return res.json({ status: 'MERCHANT_UPDATED_DEMO', is_simulated: true, profile: superStore.merchantProfile });
 });
 
-// 10. CUSTOMER SUPPORT & DISPUTE CENTER
+router.post('/merchants/outlets', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { outlet_name, city } = req.body;
+  if (!outlet_name || !city) {
+    return res.status(400).json({ error: 'Validation Error', detail: 'outlet_name and city are required.' });
+  }
+  const idx = superStore.merchantOutlets.length + 1;
+  const code = `${String(city).slice(0, 3).toUpperCase()}-BR-0${idx}`;
+  const baseVpa = superStore.merchantProfile.merchant_vpa.split('@')[0] || 'merchant';
+  const outlet = {
+    id: `out-${Date.now()}`,
+    outlet_code: code,
+    outlet_name: String(outlet_name).trim(),
+    city: String(city).trim(),
+    outlet_vpa: `${baseVpa}.0${idx}@tatitoupi`,
+    qr_reference: `MQR-OUT-${100 + idx}`,
+    today_sales: 0,
+    is_active: true
+  };
+  superStore.merchantOutlets.push(outlet);
+  return res.status(201).json({ status: 'OUTLET_CREATED', outlet });
+});
+
+router.post('/merchants/refund', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { transaction_ref } = req.body;
+  const mtx = superStore.merchantTransactions.find((m) => m.transaction_ref === transaction_ref);
+  if (!mtx) return res.status(404).json({ error: 'Merchant transaction not found' });
+  mtx.settlement_status = 'REFUNDED_TO_CUSTOMER_DEMO';
+  mtx.refund_requested = false;
+  return res.json({ status: 'MERCHANT_REFUND_APPROVED', transaction: mtx });
+});
+
+router.get('/merchants/settlement-report', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
+  let csv = 'Transaction Ref,Outlet Code,Customer Name,Customer VPA,Amount INR,Settlement Status,Timestamp\n';
+  superStore.merchantTransactions.forEach((m: any) => {
+    csv += `"${m.transaction_ref}","${m.outlet_code || 'MAIN'}","${m.customer_name}","${m.customer_vpa}",${m.amount},"${m.settlement_status}","${m.created_at}"\n`;
+  });
+  res.header('Content-Type', 'text/csv');
+  res.attachment(`Tatito_Merchant_Settlement_${new Date().toISOString().split('T')[0]}.csv`);
+  return res.send(csv);
+});
+
+// 10. CUSTOMER SUPPORT, CHAT REPLIES, FAQs & DISPUTE CENTER
 router.get('/support', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
   return res.json({
     is_simulated: true,
-    tickets: superStore.supportTickets
+    tickets: superStore.supportTickets,
+    faqs: superStore.supportFaqs
   });
 });
 
@@ -966,19 +822,66 @@ router.post('/support/tickets', requireAuth, (req: AuthenticatedRequest, res: Re
   if (!subject || !description) {
     return res.status(400).json({ error: 'Please provide both subject and description.' });
   }
+  const now = new Date().toISOString();
   const tkt = {
     id: `tkt-${Date.now()}`,
     ticket_no: `TKT-KDP-${Date.now().toString().slice(-4)}`,
-    category: category || 'General Support',
+    category: category || 'Payment Complaint',
     subject,
     description,
     transaction_ref: transaction_ref || null,
     status: 'OPEN',
     resolution_note: 'Assigned to Kadapa Branch Grievance Officer. Expected SLA: 24 hours.',
-    created_at: new Date().toISOString()
+    created_at: now,
+    messages: [
+      {
+        id: `msg-${Date.now()}`,
+        sender_role: 'customer' as const,
+        sender_name: req.user!.fullName,
+        message: description,
+        created_at: now
+      },
+      {
+        id: `msg-${Date.now() + 1}`,
+        sender_role: 'system' as const,
+        sender_name: 'Tatito Automated Triage',
+        message: 'Ticket registered with Kadapa Grievance Desk. An advisor will reply shortly.',
+        created_at: now
+      }
+    ]
   };
   superStore.supportTickets.unshift(tkt);
+  broadcastRealtimeNotification(req.user!.userId, {
+    title: 'Support Ticket Opened',
+    message: `${tkt.ticket_no}: ${tkt.subject}`,
+    category: 'support',
+    reference: tkt.ticket_no
+  });
   return res.status(201).json({ status: 'TICKET_CREATED', ticket: tkt });
+});
+
+router.post('/support/tickets/:id/reply', requireAuth, (req: AuthenticatedRequest, res: Response) => {
+  const { message } = req.body;
+  if (!message || !String(message).trim()) {
+    return res.status(400).json({ error: 'Message text is required' });
+  }
+  const tkt = superStore.supportTickets.find((t) => t.id === req.params.id);
+  if (!tkt) return res.status(404).json({ error: 'Ticket not found' });
+
+  tkt.messages = tkt.messages || [];
+  const isStaff = req.user!.role === 'admin' || req.user!.role === 'super_admin';
+  const entry = {
+    id: `msg-${Date.now()}`,
+    sender_role: isStaff ? ('agent' as const) : ('customer' as const),
+    sender_name: req.user!.fullName,
+    message: String(message).trim(),
+    created_at: new Date().toISOString()
+  };
+  tkt.messages.push(entry);
+  if (!isStaff && tkt.status === 'RESOLVED') {
+    tkt.status = 'IN_PROGRESS';
+  }
+  return res.status(201).json({ status: 'REPLY_POSTED', message: entry, ticket: tkt });
 });
 
 router.patch('/support/tickets/:id', requireAuth, requireRole('admin', 'super_admin'), (req: AuthenticatedRequest, res: Response) => {
@@ -1000,17 +903,17 @@ router.get('/search', (req: Request, res: Response) => {
     { title: 'Send Money via UPI', category: 'Payments', link: '/payments?tab=upi' },
     { title: 'Scan & Pay QR Code', category: 'Payments', link: '/payments?tab=qr' },
     { title: 'Mobile Prepaid & Postpaid Recharge', category: 'Recharges & Bills', link: '/payments?tab=bills' },
-    { title: 'APSPDCL Electricity & Utility Bills', category: 'Recharges & Bills', link: '/payments?tab=bills' },
-    { title: 'Credit Card, Rent & Education Fee Payment', category: 'Recharges & Bills', link: '/payments?tab=bills' },
+    { title: 'APSPDCL Electricity, Landline & Piped Gas Bills', category: 'Recharges & Bills', link: '/payments?tab=bills' },
+    { title: 'Credit Card, Rent, Subscriptions & Education Fees', category: 'Recharges & Bills', link: '/payments?tab=bills' },
     { title: 'UPI AutoPay & Recurring Mandates', category: 'Payments', link: '/payments?tab=autopay' },
-    { title: 'Tatito Rewards, Cashback & Referrals', category: 'Rewards', link: '/services?tab=rewards' },
+    { title: 'Tatito Rewards, Scratch Cards, Coupons & Referrals', category: 'Rewards', link: '/services?tab=rewards' },
     { title: 'Personal Expense Tracker & Split Bills', category: 'Personal Finance', link: '/services?tab=expenses' },
     { title: 'Credit Score & Financial Profile', category: 'Credit', link: '/services?tab=credit' },
     { title: 'Health, Life, Motor & Travel Insurance', category: 'Insurance', link: '/services?tab=insurance' },
     { title: '24K Digital Gold & Monthly Gold SIP', category: 'Wealth', link: '/services?tab=gold' },
     { title: 'Flights, APSRTC Buses, Trains & Hotels', category: 'Travel', link: '/services?tab=travel' },
-    { title: 'Merchant QR & Settlement Dashboard', category: 'Merchant', link: '/services?tab=merchant' },
-    { title: '24x7 Customer Support & Dispute Center', category: 'Support', link: '/services?tab=support' },
+    { title: 'Merchant QR Outlets & Settlement Dashboard', category: 'Merchant', link: '/services?tab=merchant' },
+    { title: '24x7 Customer Support, Live Chat & Dispute Center', category: 'Support', link: '/services?tab=support' },
     ...relationalDB.loan_products.map((p: any) => ({ title: p.product_name, category: 'Loans', link: `/loan-application?product=${p.product_code}` })),
     ...relationalDB.mutual_funds.map((f: any) => ({ title: f.scheme_name || f.fund_name, category: 'Mutual Funds', link: '/mutual-funds' }))
   ];

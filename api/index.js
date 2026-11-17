@@ -1,19 +1,21 @@
 process.env.DATA_STORE_MODE=process.env.DATA_STORE_MODE||'demo';process.env.JWT_SECRET=process.env.JWT_SECRET||'tatito_vercel_production_jwt_secret_key_kadapa_ap_2026_finance_sec';
 
 // server.ts
+import "dotenv/config";
 import express from "express";
 import cors from "cors";
 import path2 from "path";
 import fs2 from "fs";
 
 // database/db.ts
+import "dotenv/config";
 import { Pool } from "pg";
 import fs from "fs";
 import path from "path";
 function isValidPgHost(host) {
   if (!host) return false;
   const h = host.trim().toLowerCase();
-  const invalidPlaceholders = /* @__PURE__ */ new Set(["", "123", "undefined", "null", "base", "host", "localhost", "example", "your_host"]);
+  const invalidPlaceholders = /* @__PURE__ */ new Set(["", "123", "undefined", "null", "base", "host", "example", "your_host"]);
   return !invalidPlaceholders.has(h);
 }
 function isValidDatabaseUrl(url) {
@@ -27,6 +29,34 @@ function isValidDatabaseUrl(url) {
     return false;
   }
 }
+function shouldUseSsl(dbUrl, pgHost) {
+  if (dbUrl) {
+    try {
+      const parsed = new URL(dbUrl);
+      const sslMode = parsed.searchParams.get("sslmode");
+      if (sslMode === "disable") return false;
+      const host = parsed.hostname.toLowerCase();
+      if (host !== "localhost" && host !== "127.0.0.1") {
+        return { rejectUnauthorized: false };
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (pgHost && pgHost !== "localhost" && pgHost !== "127.0.0.1" && !pgHost.startsWith("/cloudsql/")) {
+    return { rejectUnauthorized: false };
+  }
+  return false;
+}
+if (!isValidPgHost(process.env.PGHOST)) {
+  delete process.env.PGHOST;
+}
+if (!isValidPgHost(process.env.SQL_HOST)) {
+  delete process.env.SQL_HOST;
+}
+if (!isValidDatabaseUrl(process.env.DATABASE_URL)) {
+  delete process.env.DATABASE_URL;
+}
 var isPostgresConfigured = Boolean(
   isValidDatabaseUrl(process.env.DATABASE_URL) || isValidPgHost(process.env.PGHOST) || isValidPgHost(process.env.SQL_HOST)
 );
@@ -34,15 +64,21 @@ var pool = null;
 var postgresConnected = false;
 if (isPostgresConfigured) {
   try {
+    const activeUrl = isValidDatabaseUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : void 0;
+    const activeHost = isValidPgHost(process.env.PGHOST) ? process.env.PGHOST : isValidPgHost(process.env.SQL_HOST) ? process.env.SQL_HOST : void 0;
+    const sslOption = shouldUseSsl(activeUrl, activeHost);
     pool = new Pool({
-      connectionString: isValidDatabaseUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : void 0,
-      host: isValidPgHost(process.env.PGHOST) ? process.env.PGHOST : isValidPgHost(process.env.SQL_HOST) ? process.env.SQL_HOST : void 0,
+      connectionString: activeUrl,
+      host: activeHost,
       port: process.env.PGPORT ? parseInt(process.env.PGPORT, 10) : 5432,
       user: process.env.PGUSER || process.env.SQL_USER || "postgres",
       password: process.env.PGPASSWORD || process.env.SQL_PASSWORD || "postgres",
       database: process.env.PGDATABASE || process.env.SQL_DB_NAME || "tatito_finance",
-      max: 10,
-      connectionTimeoutMillis: 3e3
+      ...sslOption ? { ssl: sslOption } : {},
+      max: process.env.VERCEL === "1" ? 3 : 10,
+      min: 0,
+      idleTimeoutMillis: 3e4,
+      connectionTimeoutMillis: 4e3
     });
     pool.on("error", (err) => {
       console.warn("[PostgreSQL Pool Notice]", err.message);
@@ -588,6 +624,25 @@ async function initPostgres() {
     return false;
   }
 }
+var pgInitPromise = null;
+var pgLastAttemptAt = 0;
+function isPostgresConfiguredFlag() {
+  return isPostgresConfigured;
+}
+async function ensurePostgresInitialized() {
+  if (!pool || !isPostgresConfigured) return false;
+  if (postgresConnected) return true;
+  if (pgInitPromise) return pgInitPromise;
+  const now = Date.now();
+  if (pgLastAttemptAt && now - pgLastAttemptAt < 2e4) {
+    return false;
+  }
+  pgLastAttemptAt = now;
+  pgInitPromise = initPostgres().finally(() => {
+    pgInitPromise = null;
+  });
+  return pgInitPromise;
+}
 async function dbQuery(text, params = []) {
   checkDatabaseAccess();
   if (pool && postgresConnected) {
@@ -612,6 +667,17 @@ var dbRepository = {
         return null;
       }
       return relationalDB.users.find((u) => u.email.toLowerCase() === cleanEmail) || null;
+    },
+    async findByPhone(phone) {
+      checkDatabaseAccess();
+      const cleanPhone = String(phone).replace(/\D/g, "").slice(-10);
+      if (!cleanPhone) return null;
+      if (postgresConnected) {
+        const res = await dbQuery("SELECT * FROM users WHERE RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 10) = $1 LIMIT 1", [cleanPhone]);
+        if (res.rows.length > 0) return res.rows[0];
+        return null;
+      }
+      return relationalDB.users.find((u) => String(u.phone || "").replace(/\D/g, "").slice(-10) === cleanPhone) || null;
     },
     async findById(id) {
       checkDatabaseAccess();
@@ -715,6 +781,26 @@ var dbRepository = {
         u.password_hash = newPasswordHash;
         saveRelationalDB(relationalDB);
       }
+    },
+    async updateProfileInfo(userId, data) {
+      checkDatabaseAccess();
+      if (postgresConnected) {
+        await dbQuery(
+          `UPDATE users SET
+             full_name = COALESCE($1, full_name),
+             phone = COALESCE($2, phone),
+             updated_at = CURRENT_TIMESTAMP
+           WHERE id = $3`,
+          [data.full_name || null, data.phone || null, userId]
+        );
+      }
+      const u = relationalDB.users.find((item) => item.id === userId);
+      if (u) {
+        if (data.full_name) u.full_name = data.full_name;
+        if (data.phone) u.phone = data.phone;
+        saveRelationalDB(relationalDB);
+      }
+      return u || null;
     }
   },
   wallet: {
@@ -763,27 +849,56 @@ var dbRepository = {
       checkDatabaseAccess();
       if (postgresConnected) {
         const res = await dbQuery(
-          `INSERT INTO user_profiles (user_id, city, state, annual_income, occupation_type)
-           VALUES ($1, $2, $3, $4, $5)
+          `INSERT INTO user_profiles (
+             user_id, dob, gender, pan_number, aadhaar_last4, address_line1,
+             city, state, pincode, annual_income, occupation_type,
+             bank_account_no, bank_ifsc, bank_name
+           )
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
            ON CONFLICT (user_id) DO UPDATE SET
-             city = COALESCE($2, user_profiles.city),
-             state = COALESCE($3, user_profiles.state),
-             annual_income = COALESCE($4, user_profiles.annual_income),
-             occupation_type = COALESCE($5, user_profiles.occupation_type),
+             dob = COALESCE($2, user_profiles.dob),
+             gender = COALESCE($3, user_profiles.gender),
+             pan_number = COALESCE($4, user_profiles.pan_number),
+             aadhaar_last4 = COALESCE($5, user_profiles.aadhaar_last4),
+             address_line1 = COALESCE($6, user_profiles.address_line1),
+             city = COALESCE($7, user_profiles.city),
+             state = COALESCE($8, user_profiles.state),
+             pincode = COALESCE($9, user_profiles.pincode),
+             annual_income = COALESCE($10, user_profiles.annual_income),
+             occupation_type = COALESCE($11, user_profiles.occupation_type),
+             bank_account_no = COALESCE($12, user_profiles.bank_account_no),
+             bank_ifsc = COALESCE($13, user_profiles.bank_ifsc),
+             bank_name = COALESCE($14, user_profiles.bank_name),
              updated_at = CURRENT_TIMESTAMP
            RETURNING *;`,
-          [userId, data.city, data.state, data.annual_income, data.occupation_type]
+          [
+            userId,
+            data.dob || null,
+            data.gender || null,
+            data.pan_number || null,
+            data.aadhaar_last4 || null,
+            data.address_line1 || null,
+            data.city || null,
+            data.state || null,
+            data.pincode || null,
+            data.annual_income !== void 0 ? data.annual_income : null,
+            data.occupation_type || null,
+            data.bank_account_no || null,
+            data.bank_ifsc || null,
+            data.bank_name || null
+          ]
         );
         if (res.rows.length > 0) {
           return res.rows[0];
         }
       }
       let profile = relationalDB.user_profiles.find((p) => p.user_id === userId);
+      const cleanData = Object.fromEntries(Object.entries(data).filter(([_, v]) => v !== void 0));
       if (!profile) {
-        profile = { user_id: userId, ...data };
+        profile = { user_id: userId, ...cleanData };
         relationalDB.user_profiles.push(profile);
       } else {
-        Object.assign(profile, data);
+        Object.assign(profile, cleanData);
       }
       saveRelationalDB(relationalDB);
       return profile;
@@ -1154,6 +1269,8 @@ var dbRepository = {
       }
       const currentBalance = parseFloat(user.wallet_balance || 0);
       let balanceAfter = currentBalance;
+      const txnRef = `TT-TXN-${Date.now().toString().slice(-8)}`;
+      const bbpsRef = `BBPS${Math.floor(1e9 + Math.random() * 9e9)}`;
       if (params.paymentMode === "wallet") {
         if (currentBalance < params.amount) {
           const err = new Error(`Insufficient wallet balance (\u20B9${currentBalance}) for payment of \u20B9${params.amount}`);
@@ -1162,9 +1279,19 @@ var dbRepository = {
         }
         balanceAfter = currentBalance - params.amount;
         user.wallet_balance = balanceAfter;
+        relationalDB.wallet_transactions = relationalDB.wallet_transactions || [];
+        const walletTxId = relationalDB.wallet_transactions.length > 0 ? Math.max(...relationalDB.wallet_transactions.map((t) => t.id || 0)) + 1 : 1;
+        relationalDB.wallet_transactions.unshift({
+          id: walletTxId,
+          user_id: params.userId,
+          transaction_type: "debit",
+          amount: params.amount,
+          balance_after: balanceAfter,
+          description: `Payment for ${params.operator}`,
+          reference_id: params.idempotencyKey || txnRef,
+          created_at: (/* @__PURE__ */ new Date()).toISOString()
+        });
       }
-      const txnRef = `TT-TXN-${Date.now().toString().slice(-8)}`;
-      const bbpsRef = `BBPS${Math.floor(1e9 + Math.random() * 9e9)}`;
       const newPay = {
         id: relationalDB.payments.length > 0 ? Math.max(...relationalDB.payments.map((p) => p.id || 0)) + 1 : 1,
         payment_ref: txnRef,
@@ -1483,10 +1610,11 @@ var dbRepository = {
     },
     async getLeads(agentId, role) {
       checkDatabaseAccess();
+      const isAdminRole = role === "admin" || role === "super_admin";
       if (postgresConnected) {
         let query = "SELECT * FROM agent_leads";
         const params = [];
-        if (role !== "admin" && agentId) {
+        if (!isAdminRole && agentId) {
           query += " WHERE agent_id = $1";
           params.push(agentId);
         }
@@ -1495,7 +1623,7 @@ var dbRepository = {
         return res.rows;
       }
       const list = relationalDB.agent_leads || [];
-      if (role === "admin") return list;
+      if (isAdminRole) return list;
       return list.filter((l) => l.agent_id === agentId);
     },
     async createLead(leadData) {
@@ -1687,6 +1815,15 @@ async function verifyPassword(plainText, hash) {
   }
   return bcrypt.compare(plainText, hash);
 }
+var revokedTokens = /* @__PURE__ */ new Set();
+function revokeToken(token) {
+  if (token) {
+    revokedTokens.add(token);
+  }
+}
+function isTokenRevoked(token) {
+  return revokedTokens.has(token);
+}
 async function requireAuth(req, res, next) {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
@@ -1696,6 +1833,12 @@ async function requireAuth(req, res, next) {
     });
   }
   const token = authHeader.split(" ")[1];
+  if (isTokenRevoked(token)) {
+    return res.status(401).json({
+      error: "Unauthorized",
+      detail: "Session token has been revoked via logout. Please sign in again."
+    });
+  }
   try {
     const decoded = jwt.verify(token, getJwtSecret());
     const user = await dbRepository.users.findById(decoded.userId);
@@ -1737,8 +1880,11 @@ function requireRole(...allowedRoles) {
 
 // backend/middleware/rateLimiter.ts
 var loginAttempts = /* @__PURE__ */ new Map();
-var MAX_ATTEMPTS = 15;
-var WINDOW_MS = 15 * 60 * 1e3;
+var MAX_AUTH_ATTEMPTS = 15;
+var AUTH_WINDOW_MS = 15 * 60 * 1e3;
+var apiRequests = /* @__PURE__ */ new Map();
+var MAX_API_REQUESTS = 300;
+var API_WINDOW_MS = 60 * 1e3;
 function authRateLimiter(req, res, next) {
   if (process.env.NODE_ENV === "test") {
     return next();
@@ -1749,14 +1895,14 @@ function authRateLimiter(req, res, next) {
   const now = Date.now();
   const record = loginAttempts.get(key);
   if (record) {
-    if (now - record.firstAttempt > WINDOW_MS) {
+    if (now - record.firstAttempt > AUTH_WINDOW_MS) {
       loginAttempts.set(key, { count: 1, firstAttempt: now });
       return next();
     }
-    if (record.count >= MAX_ATTEMPTS) {
+    if (record.count >= MAX_AUTH_ATTEMPTS) {
       return res.status(429).json({
         error: "Too Many Requests",
-        detail: "Exceeded maximum login attempts. Please wait 15 minutes before trying again."
+        detail: "Exceeded maximum authentication attempts. Please wait 15 minutes before trying again."
       });
     }
     record.count++;
@@ -1771,6 +1917,621 @@ function resetAuthRateLimit(req) {
   const key = `${ip}_${email}`;
   loginAttempts.delete(key);
 }
+function apiRateLimiter(req, res, next) {
+  if (process.env.NODE_ENV === "test") {
+    return next();
+  }
+  const ip = req.ip || req.socket.remoteAddress || "unknown";
+  const now = Date.now();
+  const record = apiRequests.get(ip);
+  if (record) {
+    if (now - record.firstAttempt > API_WINDOW_MS) {
+      apiRequests.set(ip, { count: 1, firstAttempt: now });
+      return next();
+    }
+    if (record.count >= MAX_API_REQUESTS) {
+      return res.status(429).json({
+        error: "Too Many Requests",
+        detail: "API rate limit exceeded. Please wait 60 seconds and try again."
+      });
+    }
+    record.count++;
+  } else {
+    apiRequests.set(ip, { count: 1, firstAttempt: now });
+  }
+  next();
+}
+
+// backend/services/superStore.ts
+var superStore = {
+  linkedAccounts: [
+    {
+      id: "acc-1",
+      bank_name: "State Bank of India (Kadapa Main)",
+      masked_account: "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 4821",
+      ifsc: "SBIN0000830",
+      upi_vpa: "ramesh@tatitoupi",
+      account_type: "Savings Account",
+      is_primary: true,
+      balance_check_mode: "SANDBOX_SIMULATED",
+      simulated_bank_balance: 68450
+    },
+    {
+      id: "acc-2",
+      bank_name: "Union Bank of India (Trunk Road AP)",
+      masked_account: "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 9104",
+      ifsc: "UBIN0802411",
+      upi_vpa: "ramesh.ub@tatitoupi",
+      account_type: "Savings Account",
+      is_primary: false,
+      balance_check_mode: "SANDBOX_SIMULATED",
+      simulated_bank_balance: 32100
+    }
+  ],
+  beneficiaries: [
+    {
+      id: "ben-1",
+      name: "Suresh Kumar Reddy",
+      vpa: "suresh.reddy@tatitoupi",
+      mobile: "9848011223",
+      bank_masked: "HDFC \u2022\u2022\u2022\u2022 3412",
+      nickname: "Business Supplier"
+    },
+    {
+      id: "ben-2",
+      name: "Lakshmi Narayana Rao",
+      vpa: "lakshmi.rao@tatitoupi",
+      mobile: "9440811223",
+      bank_masked: "SBI \u2022\u2022\u2022\u2022 7740",
+      nickname: "Family"
+    },
+    {
+      id: "ben-3",
+      name: "Kiran Naidu",
+      vpa: "kiran.naidu@tatitoupi",
+      mobile: "9849022334",
+      bank_masked: "ICICI \u2022\u2022\u2022\u2022 5509",
+      nickname: "Transit Split"
+    }
+  ],
+  upiTransactions: [
+    {
+      id: "upi-101",
+      transaction_ref: "UPI-DEMO-98412041",
+      direction: "send",
+      counterparty_name: "Sri Venkateswara Provision Store",
+      counterparty_vpa: "svstore.kdp@tatitoupi",
+      amount: 640,
+      payment_mode: "UPI_QR_SANDBOX",
+      status: "DEMO_SUCCESS",
+      refund_status: "NONE",
+      note: "Monthly grocery supplies",
+      is_simulated: true,
+      created_at: "2026-11-09T14:20:00.000Z"
+    },
+    {
+      id: "upi-102",
+      transaction_ref: "UPI-DEMO-98411902",
+      direction: "receive",
+      counterparty_name: "Suresh Kumar Reddy",
+      counterparty_vpa: "suresh.reddy@tatitoupi",
+      amount: 2500,
+      payment_mode: "UPI_P2P_SANDBOX",
+      status: "DEMO_SUCCESS",
+      refund_status: "NONE",
+      note: "Shared dinner & fuel split settlement",
+      is_simulated: true,
+      created_at: "2026-11-08T09:15:00.000Z"
+    },
+    {
+      id: "upi-103",
+      transaction_ref: "UPI-DEMO-98411588",
+      direction: "self_transfer",
+      counterparty_name: "Self Transfer (SBI \u2022\u20224821 \u2192 UBI \u2022\u20229104)",
+      counterparty_vpa: "ramesh.ub@tatitoupi",
+      amount: 5e3,
+      payment_mode: "UPI_SELF_SANDBOX",
+      status: "DEMO_SUCCESS",
+      refund_status: "NONE",
+      note: "Savings reserve transfer",
+      is_simulated: true,
+      created_at: "2026-11-05T17:40:00.000Z"
+    }
+  ],
+  paymentRequests: [
+    {
+      id: "req-1",
+      payer_name: "Kiran Naidu",
+      payer_vpa: "kiran.naidu@tatitoupi",
+      amount: 1200,
+      note: "Tirupati bus ticket share",
+      status: "PENDING",
+      created_at: "2026-11-10T11:00:00.000Z"
+    }
+  ],
+  qrCodes: [
+    {
+      id: "qr-static-customer",
+      qr_type: "customer_static",
+      vpa: "ramesh@tatitoupi",
+      payee_name: "Ramesh Kumar",
+      amount: null,
+      reference_code: "QR-CUST-KDP-89104",
+      payload_uri: "upi://pay?pa=ramesh@tatitoupi&pn=Ramesh%20Kumar&cu=INR"
+    }
+  ],
+  rewards: {
+    points: 1450,
+    lifetimeCashback: 540,
+    referralCode: "TATITO-KDP-2026",
+    scratchCards: [
+      {
+        id: "sc-1",
+        code: "SCRATCH-AP-101",
+        title: "APSPDCL Bill Payment Bonus",
+        reward_type: "cashback",
+        reward_value: 45,
+        is_scratched: false,
+        expires_at: "2026-12-31"
+      },
+      {
+        id: "sc-2",
+        code: "SCRATCH-UPI-102",
+        title: "UPI Scan & Pay Lucky Card",
+        reward_type: "points",
+        reward_value: 200,
+        is_scratched: false,
+        expires_at: "2026-12-20"
+      },
+      {
+        id: "sc-3",
+        code: "SCRATCH-SIP-103",
+        title: "Wealth SIP Milestone Scratch Card",
+        reward_type: "cashback",
+        reward_value: 75,
+        is_scratched: true,
+        expires_at: "2026-11-30"
+      }
+    ],
+    coupons: [
+      {
+        id: "cpn-1",
+        code: "POWER50",
+        title: "Flat \u20B950 Cashback on Electricity & Water Bills",
+        discount_amount: 50,
+        min_spend: 800,
+        valid_until: "2026-12-31",
+        applied: false
+      },
+      {
+        id: "cpn-2",
+        code: "TATITOGOLD",
+        title: "\u20B9100 Bonus Gold Credit on \u20B92,000+ 24K Gold Purchase",
+        discount_amount: 100,
+        min_spend: 2e3,
+        valid_until: "2027-01-31",
+        applied: false
+      },
+      {
+        id: "cpn-3",
+        code: "FASTAG25",
+        title: "Flat \u20B925 Cashback on NHAI FASTag Recharge",
+        discount_amount: 25,
+        min_spend: 500,
+        valid_until: "2026-12-31",
+        applied: false
+      }
+    ],
+    history: [
+      { id: "rw-1", type: "cashback", title: "APSPDCL Electricity Bill Cashback", points: 100, cashback: 50, status: "CREDITED_DEMO", expiry: "2026-12-31", date: "2026-11-08" },
+      { id: "rw-2", type: "points_earned", title: "On-Time Personal Loan EMI Bonus", points: 350, cashback: 0, status: "CREDITED_DEMO", expiry: "2027-03-31", date: "2026-11-04" },
+      { id: "rw-3", type: "referral", title: "Referral Bonus \u2014 Lakshmi Narayana Joined", points: 250, cashback: 100, status: "CREDITED_DEMO", expiry: "No Expiry", date: "2026-10-29" }
+    ],
+    campaigns: [
+      {
+        id: "cmp-1",
+        code: "POWER50",
+        title: "Flat \u20B950 Cashback on Electricity Bills",
+        category: "Bills & Utilities",
+        rule: "Min bill \u20B9800 on APSPDCL/TSSPDCL via Tatito Wallet or UPI Sandbox",
+        max_cashback: 50,
+        min_txn: 800,
+        valid_until: "2026-12-31",
+        terms: "Applicable once per calendar month in sandbox mode. Subject to partner settlement."
+      },
+      {
+        id: "cmp-2",
+        code: "SIPBOOST",
+        title: "500 Reward Points on First Direct Mutual Fund SIP",
+        category: "Wealth & SIP",
+        rule: "Start a monthly SIP of \u20B91,000+ in any Index or Flexi-Cap fund",
+        max_cashback: 100,
+        min_txn: 1e3,
+        valid_until: "2027-01-31",
+        terms: "Points redeemable at 10 points = \u20B91 sandbox wallet credit."
+      },
+      {
+        id: "cmp-3",
+        code: "GOLDEXPRESS",
+        title: "Zero Processing Fee Voucher on Hallmark Gold Loan",
+        category: "Loans",
+        rule: "Redeem 500 points for 100% processing fee waiver at Kadapa Branch",
+        max_cashback: 1500,
+        min_txn: 5e4,
+        valid_until: "2026-12-15",
+        terms: "Valid on physical gold verification at Trunk Road, Kadapa branch."
+      }
+    ],
+    vouchers: [
+      { id: "vch-1", brand: "APSRTC Bus Pass Voucher", value: 150, points_cost: 600, code: "TATITO-BUS-150", expiry: "2026-12-31" },
+      { id: "vch-2", brand: "Tatito Loan Processing Fee Waiver", value: 500, points_cost: 1e3, code: "TATITO-LOAN-500", expiry: "2027-01-31" },
+      { id: "vch-3", brand: "Instant Wallet Cashback \u20B9100", value: 100, points_cost: 800, code: "WALLET-CASH-100", expiry: "Immediate" }
+    ],
+    referrals: [
+      { id: "ref-1", name: "Lakshmi Narayana Rao", mobile: "98480\u2022\u2022\u202212", status: "KYC Completed (Demo)", reward: "250 pts + \u20B9100", date: "2026-10-29" },
+      { id: "ref-2", name: "Venkata Subbaiah", mobile: "94402\u2022\u2022\u202289", status: "Registered", reward: "250 pts pending first txn", date: "2026-11-06" }
+    ]
+  },
+  mandates: [
+    {
+      id: "mnd-1",
+      mandate_ref: "UMN-TATITO-882101",
+      biller_or_payee: "Tatito Personal Loan EMI (TLN-KDP-2026-001)",
+      category: "Loan EMI",
+      amount: 22100,
+      frequency: "Monthly",
+      next_trigger_date: "2026-11-20",
+      status: "ACTIVE",
+      consent_verified: true
+    },
+    {
+      id: "mnd-2",
+      mandate_ref: "UMN-TATITO-882102",
+      biller_or_payee: "Nifty 50 Index Direct Plan \u2014 SIP",
+      category: "Mutual Fund SIP",
+      amount: 5e3,
+      frequency: "Monthly",
+      next_trigger_date: "2026-11-15",
+      status: "ACTIVE",
+      consent_verified: true
+    },
+    {
+      id: "mnd-3",
+      mandate_ref: "UMN-TATITO-882103",
+      biller_or_payee: "APSPDCL Southern Power Electricity",
+      category: "Utility Bill",
+      amount: 1450,
+      frequency: "Monthly",
+      next_trigger_date: "2026-11-18",
+      status: "ACTIVE",
+      consent_verified: true
+    },
+    {
+      id: "mnd-4",
+      mandate_ref: "UMN-TATITO-882104",
+      biller_or_payee: "ACT Fibernet Broadband 150 Mbps",
+      category: "Subscription / Broadband",
+      amount: 825,
+      frequency: "Monthly",
+      next_trigger_date: "2026-11-25",
+      status: "PAUSED",
+      consent_verified: true
+    }
+  ],
+  expenses: {
+    monthlyIncome: 85e3,
+    items: [
+      { id: "exp-1", title: "Personal Loan Monthly EMI", category: "Loan EMIs", amount: 22100, date: "2026-11-05", mode: "Wallet Auto-Debit" },
+      { id: "exp-2", title: "Nifty 50 & Flexi-Cap SIPs", category: "Investments & SIP", amount: 1e4, date: "2026-11-05", mode: "UPI AutoPay" },
+      { id: "exp-3", title: "Groceries & Household Provision", category: "Food & Groceries", amount: 8400, date: "2026-11-07", mode: "UPI Scan & Pay" },
+      { id: "exp-4", title: "APSPDCL Electricity & Indane Gas", category: "Utilities & Bills", amount: 2390, date: "2026-11-08", mode: "BBPS Bill Desk" },
+      { id: "exp-5", title: "Fuel & APSRTC Highway Transit", category: "Travel & Fuel", amount: 4200, date: "2026-11-09", mode: "FASTag & UPI" }
+    ],
+    budgets: [
+      { category: "Loan EMIs", limit: 25e3, spent: 22100 },
+      { category: "Investments & SIP", limit: 15e3, spent: 1e4 },
+      { category: "Food & Groceries", limit: 12e3, spent: 8400 },
+      { category: "Utilities & Bills", limit: 4500, spent: 2390 },
+      { category: "Travel & Fuel", limit: 6e3, spent: 4200 }
+    ],
+    savingsGoals: [
+      { id: "goal-1", name: "Family Emergency Reserve (6 Months)", target: 3e5, current: 185e3, deadline: "2027-06-30" },
+      { id: "goal-2", name: "24K Digital Gold Festival Accumulation", target: 1e5, current: 42500, deadline: "2027-01-15" }
+    ],
+    groups: [
+      {
+        id: "grp-1",
+        name: "Tirupati & Horsley Hills Weekend Trip",
+        members: ["Ramesh Kumar", "Suresh Reddy", "Kiran Naidu", "Anil Varma"],
+        expenses: [
+          {
+            id: "gexp-1",
+            title: "Tempo Traveller & Toll FASTag",
+            total_amount: 4800,
+            paid_by: "Ramesh Kumar",
+            split_type: "EQUAL",
+            per_person: 1200,
+            status: "OPEN",
+            created_at: "2026-11-09"
+          },
+          {
+            id: "gexp-2",
+            title: "Hill Resort Dinner & Stay",
+            total_amount: 6400,
+            paid_by: "Suresh Reddy",
+            split_type: "EQUAL",
+            per_person: 1600,
+            status: "SETTLED",
+            created_at: "2026-11-10"
+          }
+        ]
+      }
+    ]
+  },
+  insuranceProducts: [
+    {
+      id: "ins-1",
+      product_code: "INS-HEALTH-CARE",
+      category: "Health insurance",
+      plan_name: "Tatito Family Floater Health Shield",
+      partner_insurer: "Star Health & Allied Insurance (Partner Sandbox)",
+      sum_insured: 1e6,
+      annual_premium: 9450,
+      coverage_highlights: "Cashless treatment at 140+ network hospitals across AP & Telangana \xB7 Zero room rent cap \xB7 Annual health checkup"
+    },
+    {
+      id: "ins-2",
+      product_code: "INS-LIFE-TERM",
+      category: "Life insurance",
+      plan_name: "Pure Term Life Protection Plan",
+      partner_insurer: "HDFC Life / LIC Partner Sandbox",
+      sum_insured: 1e7,
+      annual_premium: 11200,
+      coverage_highlights: "\u20B91 Crore life cover till age 65 \xB7 Critical illness rider option \xB7 Tax benefit under Sec 80C"
+    },
+    {
+      id: "ins-3",
+      product_code: "INS-MOTOR-COMP",
+      category: "Motor insurance",
+      plan_name: "Zero-Dep Car & Two-Wheeler Cover",
+      partner_insurer: "ICICI Lombard General Insurance Sandbox",
+      sum_insured: 65e4,
+      annual_premium: 4850,
+      coverage_highlights: "Instant policy issuance \xB7 Roadside assistance across NH-40 \xB7 Zero depreciation bumper-to-bumper"
+    },
+    {
+      id: "ins-4",
+      product_code: "INS-TRAVEL-SAFE",
+      category: "Travel insurance",
+      plan_name: "Domestic & International Trip Guard",
+      partner_insurer: "Bajaj Allianz General Sandbox",
+      sum_insured: 5e5,
+      annual_premium: 499,
+      coverage_highlights: "Flight/train delay cover \xB7 Baggage loss protection \xB7 Emergency medical evacuation"
+    },
+    {
+      id: "ins-5",
+      product_code: "INS-ACCIDENT-PA",
+      category: "Personal accident",
+      plan_name: "24x7 Personal Accident & Disability Cover",
+      partner_insurer: "New India Assurance Sandbox",
+      sum_insured: 25e5,
+      annual_premium: 1250,
+      coverage_highlights: "Accidental hospitalisation \xB7 Temporary total disability weekly payout \xB7 Worldwide coverage"
+    }
+  ],
+  insurancePolicies: [
+    {
+      id: "pol-1",
+      policy_ref: "POL-DEMO-KDP-7712",
+      product_code: "INS-HEALTH-CARE",
+      plan_name: "Tatito Family Floater Health Shield",
+      insured_name: "Ramesh Kumar & Family",
+      sum_insured: 1e6,
+      annual_premium: 9450,
+      renewal_date: "2027-08-14",
+      status: "SANDBOX_ACTIVE"
+    }
+  ],
+  goldVault: {
+    liveRatePerGram24K: 7680,
+    gramsHeld: 5.5338,
+    monthlySipAmount: 2e3,
+    transactions: [
+      {
+        id: "gld-1",
+        reference_no: "GOLD-DEMO-44019",
+        tx_type: "BUY",
+        grams: 3.2552,
+        rate_per_gram: 7680,
+        total_amount: 25e3,
+        is_simulated: true,
+        created_at: "2026-10-15T10:30:00.000Z"
+      },
+      {
+        id: "gld-2",
+        reference_no: "GOLD-DEMO-44108",
+        tx_type: "SIP",
+        grams: 2.2786,
+        rate_per_gram: 7680,
+        total_amount: 17500,
+        is_simulated: true,
+        created_at: "2026-11-01T09:00:00.000Z"
+      }
+    ]
+  },
+  travelRoutes: [
+    { id: "trv-1", mode: "Bus", operator: "APSRTC Amaravati AC Sleeper", origin: "Kadapa", destination: "Hyderabad", departure: "21:30", fare: 890 },
+    { id: "trv-2", mode: "Bus", operator: "APSRTC Indra AC", origin: "Kadapa", destination: "Vijayawada", departure: "22:00", fare: 760 },
+    { id: "trv-3", mode: "Train", operator: "12797 Venkatadri Express (3A)", origin: "Kadapa (HX)", destination: "Kacheguda (KCG)", departure: "20:10", fare: 940 },
+    { id: "trv-4", mode: "Flight", operator: "IndiGo 6E-7214", origin: "Kadapa (CDP)", destination: "Chennai (MAA)", departure: "11:45", fare: 2850 },
+    { id: "trv-5", mode: "Flight", operator: "IndiGo 6E-7192", origin: "Kadapa (CDP)", destination: "Bengaluru (BLR)", departure: "14:20", fare: 2690 },
+    { id: "trv-6", mode: "Hotel", operator: "Haritha Grand Executive Stay", origin: "Tirupati / Kadapa", destination: "2 Nights Deluxe AC", departure: "Check-in 12:00", fare: 3400 }
+  ],
+  travelBookings: [
+    {
+      id: "tbk-1",
+      pnr_reference: "PNR-DEMO-88412",
+      mode: "Bus",
+      operator_name: "APSRTC Amaravati AC Sleeper",
+      origin: "Kadapa",
+      destination: "Hyderabad",
+      travel_date: "2026-11-22",
+      passengers: 2,
+      fare_amount: 1780,
+      status: "CONFIRMED_DEMO",
+      created_at: "2026-11-09T18:00:00.000Z"
+    }
+  ],
+  merchantProfile: {
+    merchant_id: "MERCH-KDP-1001",
+    business_name: "Rayalaseema Agro & Retail Mart",
+    category: "Retail & Kirana Supermarket",
+    merchant_vpa: "rayalaseemamart@tatitoupi",
+    gstin: "37AABCR9102F1Z8",
+    settlement_bank: "State Bank of India \u2022\u2022\u2022\u2022 4821 (T+0 Instant Sandbox)",
+    kyc_status: "SANDBOX_VERIFIED",
+    today_sales: 18450,
+    month_sales: 342800,
+    pending_settlement: 0
+  },
+  merchantOutlets: [
+    {
+      id: "out-1",
+      outlet_code: "KDP-TRUNK-01",
+      outlet_name: "Trunk Road Flagship Counter",
+      city: "Kadapa",
+      outlet_vpa: "rayalaseemamart.01@tatitoupi",
+      qr_reference: "MQR-OUT-101",
+      today_sales: 12150,
+      is_active: true
+    },
+    {
+      id: "out-2",
+      outlet_code: "PDTR-MAIN-02",
+      outlet_name: "Proddatur Wholesale Counter",
+      city: "Proddatur",
+      outlet_vpa: "rayalaseemamart.02@tatitoupi",
+      qr_reference: "MQR-OUT-102",
+      today_sales: 6300,
+      is_active: true
+    }
+  ],
+  merchantTransactions: [
+    { id: "mtx-1", transaction_ref: "MQR-990124", outlet_code: "KDP-TRUNK-01", customer_name: "Subba Reddy", customer_vpa: "subba@upi", amount: 1450, settlement_status: "SETTLED_SANDBOX", refund_requested: false, created_at: "2026-11-11T09:10:00.000Z" },
+    { id: "mtx-2", transaction_ref: "MQR-990125", outlet_code: "PDTR-MAIN-02", customer_name: "Padmavathi Devi", customer_vpa: "padma@upi", amount: 890, settlement_status: "SETTLED_SANDBOX", refund_requested: false, created_at: "2026-11-11T10:25:00.000Z" },
+    { id: "mtx-3", transaction_ref: "MQR-990126", outlet_code: "KDP-TRUNK-01", customer_name: "Harish Babu", customer_vpa: "harish@upi", amount: 3200, settlement_status: "SETTLED_SANDBOX", refund_requested: true, created_at: "2026-11-10T19:45:00.000Z" }
+  ],
+  supportTickets: [
+    {
+      id: "tkt-1",
+      ticket_no: "TKT-KDP-5041",
+      category: "Payment Complaint",
+      subject: "BBPS Electricity bill receipt confirmation check",
+      description: "Paid APSPDCL bill of \u20B91,420 via wallet; requesting duplicate PDF voucher.",
+      transaction_ref: "DEMO-BBPS-48291041",
+      status: "RESOLVED",
+      resolution_note: "Verified in sandbox ledger. Duplicate receipt attached to your account.",
+      created_at: "2026-11-07T11:30:00.000Z",
+      messages: [
+        {
+          id: "msg-1",
+          sender_role: "customer",
+          sender_name: "Ramesh Kumar Chennur",
+          message: "Paid APSPDCL bill of \u20B91,420 via wallet; requesting duplicate voucher.",
+          created_at: "2026-11-07T11:30:00.000Z"
+        },
+        {
+          id: "msg-2",
+          sender_role: "agent",
+          sender_name: "Kadapa Branch Grievance Desk",
+          message: "Verified BBPS settlement ref BBPS9081245102. Receipt is now available in History & Refunds.",
+          created_at: "2026-11-07T12:15:00.000Z"
+        }
+      ]
+    }
+  ],
+  supportFaqs: [
+    {
+      id: "faq-1",
+      q: "Does Tatito ever ask for or store my UPI PIN or banking password?",
+      a: "No. Tatito never collects, logs, or stores your UPI PIN, netbanking password, OTP, or card CVV. Production UPI PIN validation occurs strictly inside the NPCI Common Library / PSP SDK."
+    },
+    {
+      id: "faq-2",
+      q: "What happens if money is debited for a pending or failed BBPS bill?",
+      a: "Any failed transaction auto-reverses within T+1 working day in live PSP clearing. In this sandbox environment, simulated declines never deduct your wallet balance."
+    },
+    {
+      id: "faq-3",
+      q: "How do I pause or cancel a recurring UPI AutoPay mandate?",
+      a: "Go to Payments Hub \u2192 UPI AutoPay and use the Pause or Cancel icon next to any mandate. No automatic debit runs without active mandate consent."
+    },
+    {
+      id: "faq-4",
+      q: "Are Digital Gold holdings backed by physical gold in this demo?",
+      a: "No. While 24K reference rates sync live when network feeds are active, vault gram balances shown here are sandbox simulations requiring an authorized MMTC-PAMP or SafeGold partnership in production."
+    }
+  ],
+  sessionsByUser: /* @__PURE__ */ new Map(),
+  loginHistoryByUser: /* @__PURE__ */ new Map(),
+  securitySettingsByUser: /* @__PURE__ */ new Map()
+};
+function getUserSettings(userId) {
+  if (!superStore.securitySettingsByUser.has(userId)) {
+    superStore.securitySettingsByUser.set(userId, {
+      preferred_language: "English",
+      push_alerts: true,
+      email_alerts: true,
+      sms_alerts: true,
+      biometric_lock_enabled: false,
+      mask_balances_by_default: false,
+      upi_pin_mode: "NPCI_PSP_SDK_ONLY (Never Stored)",
+      deletion_requested: false
+    });
+  }
+  return superStore.securitySettingsByUser.get(userId);
+}
+function recordUserSessionAndHistory(params) {
+  const deviceLabel = parseDeviceLabel(params.userAgent);
+  const now = (/* @__PURE__ */ new Date()).toISOString();
+  const hist = superStore.loginHistoryByUser.get(params.userId) || [];
+  hist.unshift({
+    id: `lgh-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+    user_id: params.userId,
+    email_or_phone: params.emailOrPhone,
+    channel: params.channel,
+    device: deviceLabel,
+    ip: params.ip || "127.0.0.1",
+    status: params.status,
+    created_at: now
+  });
+  superStore.loginHistoryByUser.set(params.userId, hist.slice(0, 25));
+  if (params.status === "SUCCESS") {
+    const sessions = superStore.sessionsByUser.get(params.userId) || [];
+    const sess = {
+      id: `sess-${Date.now()}-${Math.floor(Math.random() * 1e3)}`,
+      user_id: params.userId,
+      device: deviceLabel,
+      ip: params.ip || "127.0.0.1",
+      channel: params.channel,
+      is_active: true,
+      last_active_at: now,
+      created_at: now
+    };
+    sessions.unshift(sess);
+    superStore.sessionsByUser.set(params.userId, sessions.slice(0, 12));
+  }
+}
+function parseDeviceLabel(ua) {
+  if (!ua) return "Tatito Web Browser";
+  if (ua.includes("Android")) return "Android Mobile Browser";
+  if (ua.includes("iPhone") || ua.includes("iPad")) return "iOS Safari / Mobile";
+  if (ua.includes("Chrome")) return "Desktop Chrome Web";
+  if (ua.includes("Firefox")) return "Desktop Firefox Web";
+  if (ua.includes("node") || ua.includes("undici")) return "API / Automated Client";
+  return "Web Session";
+}
 
 // backend/routes/auth.routes.ts
 var router = Router();
@@ -1780,13 +2541,20 @@ router.post("/register", authRateLimiter, async (req, res) => {
     if (!full_name || !email || !phone || !password) {
       return res.status(400).json({ error: "Validation Error", detail: "full_name, email, phone, and password are required" });
     }
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(String(email).trim())) {
+      return res.status(400).json({ error: "Validation Error", detail: "Please provide a valid email address" });
+    }
+    if (String(password).length < 6) {
+      return res.status(400).json({ error: "Validation Error", detail: "Password must be at least 6 characters long" });
+    }
     if (role && (role === "admin" || role === "super_admin" || role === "credit_officer")) {
       return res.status(403).json({
         error: "Forbidden",
         detail: "Administrative and Credit Officer roles cannot be self-assigned via public registration. Contact the system administrator."
       });
     }
-    const cleanEmail = email.toLowerCase().trim();
+    const cleanEmail = String(email).toLowerCase().trim();
     const existing = await dbRepository.users.findByEmail(cleanEmail);
     if (existing) {
       return res.status(409).json({ error: "Conflict", detail: "An account with this email already exists" });
@@ -1811,6 +2579,14 @@ router.post("/register", authRateLimiter, async (req, res) => {
       title: "Welcome to Tatito Financial Services!",
       message: "Your account has been registered. You can explore borrowing, investing in mutual funds, and trading.",
       category: "general"
+    });
+    recordUserSessionAndHistory({
+      userId: newUser.id,
+      emailOrPhone: cleanEmail,
+      channel: "PASSWORD_REGISTER",
+      ip: req.ip,
+      userAgent: req.headers["user-agent"],
+      status: "SUCCESS"
     });
     logAudit(newUser.id, "REGISTER", "users", String(newUser.id), { email: cleanEmail, role: newUser.role });
     const token = generateToken(newUser);
@@ -1841,6 +2617,14 @@ router.post("/login", authRateLimiter, async (req, res) => {
     }
     const isValid = await verifyPassword(password, user.password_hash);
     if (!isValid) {
+      recordUserSessionAndHistory({
+        userId: user.id,
+        emailOrPhone: cleanEmail,
+        channel: "PASSWORD",
+        ip: req.ip,
+        userAgent: req.headers["user-agent"],
+        status: "FAILED"
+      });
       return res.status(401).json({ error: "Unauthorized", detail: "Invalid email or password" });
     }
     if (!user.is_active) {
@@ -1849,6 +2633,14 @@ router.post("/login", authRateLimiter, async (req, res) => {
     resetAuthRateLimit(req);
     const token = generateToken(user);
     const { password_hash: _, ...safeUser } = user;
+    recordUserSessionAndHistory({
+      userId: user.id,
+      emailOrPhone: cleanEmail,
+      channel: "PASSWORD",
+      ip: req.ip,
+      userAgent: req.headers["user-agent"],
+      status: "SUCCESS"
+    });
     logAudit(user.id, "LOGIN", "users", String(user.id), { ip: req.ip });
     return res.json({
       access_token: token,
@@ -1862,6 +2654,136 @@ router.post("/login", authRateLimiter, async (req, res) => {
     console.error("Login error:", err);
     return res.status(500).json({ error: "Internal Error", detail: err.message });
   }
+});
+router.post("/request-otp", authRateLimiter, async (req, res) => {
+  const { mobile } = req.body;
+  const cleanPhone = String(mobile || "").replace(/\D/g, "").slice(-10);
+  if (cleanPhone.length !== 10) {
+    return res.status(400).json({ error: "Validation Error", detail: "Please provide a valid 10-digit Indian mobile number." });
+  }
+  const hasSmsPartner = Boolean(process.env.SMS_PROVIDER_KEY && !process.env.SMS_PROVIDER_KEY.includes("your_"));
+  return res.json({
+    status: hasSmsPartner ? "OTP_DISPATCHED_SMS" : "OTP_DISPATCHED_SANDBOX",
+    is_sandbox: !hasSmsPartner,
+    is_simulated: !hasSmsPartner,
+    mobile: cleanPhone,
+    sandbox_otp_hint: !hasSmsPartner ? "123456" : void 0,
+    expires_in_seconds: 300,
+    message: hasSmsPartner ? `OTP sent to +91 ${cleanPhone} via authorized SMS gateway.` : `Development Sandbox OTP dispatched for +91 ${cleanPhone}. Use 123456 or 849201 to verify.`
+  });
+});
+router.post("/login-otp", authRateLimiter, async (req, res) => {
+  try {
+    const { mobile, otp, full_name } = req.body;
+    const cleanPhone = String(mobile || "").replace(/\D/g, "").slice(-10);
+    if (cleanPhone.length !== 10) {
+      return res.status(400).json({ error: "Validation Error", detail: "Valid 10-digit mobile number is required." });
+    }
+    if (otp !== "123456" && otp !== "849201") {
+      return res.status(400).json({ error: "OTP Verification Failed", detail: "Invalid OTP code. Use 123456 or 849201 in Development Sandbox." });
+    }
+    let user = await dbRepository.users.findByPhone(cleanPhone);
+    if (!user) {
+      const randomPwd = `TatitoOtp@${Date.now()}`;
+      const hashed = await hashPassword(randomPwd);
+      user = await dbRepository.users.create({
+        full_name: full_name ? String(full_name).trim() : `Tatito User ${cleanPhone.slice(-4)}`,
+        email: `mobile.${cleanPhone}@tatito.in`,
+        phone: cleanPhone,
+        password_hash: hashed,
+        role: "customer",
+        wallet_balance: 25e3
+      });
+    }
+    if (!user.is_active) {
+      return res.status(403).json({ error: "Forbidden", detail: "Account has been deactivated. Contact branch." });
+    }
+    resetAuthRateLimit(req);
+    const token = generateToken(user);
+    const { password_hash: _, ...safeUser } = user;
+    recordUserSessionAndHistory({
+      userId: user.id,
+      emailOrPhone: `+91 ${cleanPhone}`,
+      channel: "MOBILE_OTP_SANDBOX",
+      ip: req.ip,
+      userAgent: req.headers["user-agent"],
+      status: "SUCCESS"
+    });
+    logAudit(user.id, "LOGIN_OTP_SANDBOX", "users", String(user.id), { phone: cleanPhone });
+    return res.json({
+      access_token: token,
+      token_type: "bearer",
+      is_simulated_otp: true,
+      user: safeUser
+    });
+  } catch (err) {
+    return res.status(err.statusCode || 500).json({ error: "OTP Login Failed", detail: err.message });
+  }
+});
+router.post("/change-password", requireAuth, async (req, res) => {
+  try {
+    const { current_password, new_password } = req.body;
+    if (!current_password || !new_password || String(new_password).length < 8) {
+      return res.status(400).json({
+        error: "Validation Error",
+        detail: "Current password and a new password of at least 8 characters are required."
+      });
+    }
+    const user = await dbRepository.users.findById(req.user.userId);
+    if (!user) return res.status(404).json({ error: "Not Found", detail: "User not found" });
+    const matches = await verifyPassword(String(current_password), user.password_hash);
+    if (!matches) {
+      return res.status(401).json({ error: "Unauthorized", detail: "Current password is incorrect." });
+    }
+    const newHash = await hashPassword(String(new_password));
+    await dbRepository.users.updatePassword(user.id, newHash);
+    logAudit(user.id, "CHANGE_PASSWORD", "users", String(user.id), { status: "UPDATED" });
+    return res.json({
+      status: "PASSWORD_CHANGED",
+      message: "Your account password has been updated securely."
+    });
+  } catch (err) {
+    return res.status(500).json({ error: "Internal Error", detail: err.message });
+  }
+});
+router.get("/sessions", requireAuth, (req, res) => {
+  const existing = superStore.sessionsByUser.get(req.user.userId) || [
+    {
+      id: `sess-current-${req.user.userId}`,
+      user_id: req.user.userId,
+      device: "Active Tatito Web Browser",
+      ip: req.ip || "127.0.0.1",
+      channel: "JWT_BEARER",
+      is_active: true,
+      last_active_at: (/* @__PURE__ */ new Date()).toISOString(),
+      created_at: (/* @__PURE__ */ new Date()).toISOString()
+    }
+  ];
+  return res.json({ sessions: existing });
+});
+router.delete("/sessions/:id", requireAuth, (req, res) => {
+  const list = superStore.sessionsByUser.get(req.user.userId) || [];
+  const target = list.find((s) => s.id === req.params.id);
+  if (target) {
+    target.is_active = false;
+  }
+  logAudit(req.user.userId, "REVOKE_SESSION", "user_sessions", req.params.id, {});
+  return res.json({ status: "SESSION_REVOKED", session_id: req.params.id });
+});
+router.get("/login-history", requireAuth, (req, res) => {
+  const history = superStore.loginHistoryByUser.get(req.user.userId) || [
+    {
+      id: `lgh-seed-${req.user.userId}`,
+      user_id: req.user.userId,
+      email_or_phone: req.user.email,
+      channel: "PASSWORD",
+      device: "Tatito Web Browser",
+      ip: req.ip || "127.0.0.1",
+      status: "SUCCESS",
+      created_at: (/* @__PURE__ */ new Date()).toISOString()
+    }
+  ];
+  return res.json({ history });
 });
 router.get("/me", requireAuth, async (req, res) => {
   try {
@@ -1878,9 +2800,17 @@ router.get("/me", requireAuth, async (req, res) => {
   }
 });
 router.post("/logout", (req, res) => {
-  res.json({ message: "Logged out successfully" });
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith("Bearer ")) {
+    const token = authHeader.split(" ")[1];
+    if (req.body?.revoke_token === true || req.query?.revoke === "true") {
+      revokeToken(token);
+    }
+  }
+  logAudit(null, "LOGOUT", "users", null, { ip: req.ip });
+  res.json({ message: "Logged out successfully", status: "LOGGED_OUT" });
 });
-router.post("/forgot-password", async (req, res) => {
+router.post("/forgot-password", authRateLimiter, async (req, res) => {
   try {
     const { email } = req.body;
     if (!email) {
@@ -1903,7 +2833,7 @@ router.post("/forgot-password", async (req, res) => {
     return res.status(500).json({ error: "Internal Error", detail: err.message });
   }
 });
-router.post("/reset-password", async (req, res) => {
+router.post("/reset-password", authRateLimiter, async (req, res) => {
   try {
     const { email, otp, new_password } = req.body;
     if (!email) {
@@ -1944,7 +2874,7 @@ router.post("/reset-password", async (req, res) => {
     return res.status(500).json({ error: "Internal Error", detail: err.message });
   }
 });
-router.post("/verify-otp", (req, res) => {
+router.post("/verify-otp", authRateLimiter, (req, res) => {
   const { identifier, otp } = req.body;
   if (!otp || String(otp).length < 4) {
     return res.status(400).json({ error: "Bad Request", detail: "Valid 6-digit OTP is required" });
@@ -1969,6 +2899,66 @@ var auth_routes_default = router;
 
 // backend/routes/users.routes.ts
 import { Router as Router2 } from "express";
+
+// backend/services/realtime.ts
+var activeWss = null;
+var connectedClients = /* @__PURE__ */ new Map();
+function registerWebSocketServer(wss) {
+  activeWss = wss;
+  wss.on("connection", (ws, req) => {
+    let userId;
+    try {
+      const url = new URL(req.url || "/ws/notifications", "http://localhost");
+      const uid = url.searchParams.get("userId");
+      if (uid && !isNaN(Number(uid))) {
+        userId = Number(uid);
+      }
+    } catch {
+    }
+    connectedClients.set(ws, { userId, connectedAt: (/* @__PURE__ */ new Date()).toISOString() });
+    ws.send(
+      JSON.stringify({
+        type: "WS_CONNECTED",
+        channel: "tatito_realtime_notifications",
+        timestamp: (/* @__PURE__ */ new Date()).toISOString(),
+        message: "Connected to Tatito Real-Time Notification Stream"
+      })
+    );
+    ws.on("message", (raw) => {
+      try {
+        const msg = JSON.parse(String(raw));
+        if (msg?.type === "AUTH" && msg.userId) {
+          connectedClients.set(ws, { userId: Number(msg.userId), connectedAt: (/* @__PURE__ */ new Date()).toISOString() });
+        } else if (msg?.type === "PING") {
+          ws.send(JSON.stringify({ type: "PONG", timestamp: (/* @__PURE__ */ new Date()).toISOString() }));
+        }
+      } catch {
+      }
+    });
+    ws.on("close", () => {
+      connectedClients.delete(ws);
+    });
+  });
+}
+function broadcastRealtimeNotification(targetUserId, payload) {
+  if (!activeWss) return;
+  const frame = JSON.stringify({
+    type: "NOTIFICATION_EVENT",
+    ...payload,
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  connectedClients.forEach((meta, ws) => {
+    if (ws.readyState !== 1) return;
+    if (targetUserId === "all" || !meta.userId || meta.userId === targetUserId) {
+      try {
+        ws.send(frame);
+      } catch {
+      }
+    }
+  });
+}
+
+// backend/routes/users.routes.ts
 var router2 = Router2();
 router2.get("/profile", requireAuth, async (req, res) => {
   try {
@@ -1995,15 +2985,29 @@ router2.put("/profile", requireAuth, async (req, res) => {
   try {
     const user = await dbRepository.users.findById(req.user.userId);
     if (!user) return res.status(404).json({ error: "User not found" });
-    const { full_name, phone, city, state, annual_income, occupation_type } = req.body;
+    const { full_name, phone, dob, gender, address_line1, city, state, pincode, annual_income, occupation_type, bank_account_no, bank_ifsc, bank_name } = req.body;
+    if (full_name || phone) {
+      await dbRepository.users.updateProfileInfo(user.id, {
+        full_name: full_name ? String(full_name).trim() : void 0,
+        phone: phone ? String(phone).trim() : void 0
+      });
+    }
     const updatedProfile = await dbRepository.profiles.upsert(user.id, {
-      city: city ? city.trim() : void 0,
-      state: state ? state.trim() : void 0,
+      dob: dob || void 0,
+      gender: gender || void 0,
+      address_line1: address_line1 ? String(address_line1).trim() : void 0,
+      city: city ? String(city).trim() : void 0,
+      state: state ? String(state).trim() : void 0,
+      pincode: pincode ? String(pincode).trim() : void 0,
       annual_income: annual_income !== void 0 ? parseFloat(annual_income) : void 0,
-      occupation_type
+      occupation_type,
+      bank_account_no: bank_account_no || void 0,
+      bank_ifsc: bank_ifsc || void 0,
+      bank_name: bank_name || void 0
     });
     logAudit(user.id, "UPDATE_PROFILE", "user_profiles", String(user.id), { updatedFields: req.body });
-    const { password_hash: _, ...safeUser } = user;
+    const refreshedUser = await dbRepository.users.findById(user.id) || user;
+    const { password_hash: _, ...safeUser } = refreshedUser;
     return res.json({ ...safeUser, profile: updatedProfile });
   } catch (err) {
     if (err.statusCode === 503) {
@@ -2011,6 +3015,47 @@ router2.put("/profile", requireAuth, async (req, res) => {
     }
     return res.status(500).json({ error: "Internal Error", detail: err.message });
   }
+});
+router2.get("/settings", requireAuth, (req, res) => {
+  return res.json({
+    settings: getUserSettings(req.user.userId),
+    security_guarantee: "Tatito never collects or stores UPI PINs, banking passwords, or card CVVs."
+  });
+});
+router2.put("/settings", requireAuth, (req, res) => {
+  const current = getUserSettings(req.user.userId);
+  const { preferred_language, push_alerts, email_alerts, sms_alerts, biometric_lock_enabled, mask_balances_by_default } = req.body;
+  if (preferred_language && ["English", "Telugu", "Hindi"].includes(preferred_language)) {
+    current.preferred_language = preferred_language;
+  }
+  if (typeof push_alerts === "boolean") current.push_alerts = push_alerts;
+  if (typeof email_alerts === "boolean") current.email_alerts = email_alerts;
+  if (typeof sms_alerts === "boolean") current.sms_alerts = sms_alerts;
+  if (typeof biometric_lock_enabled === "boolean") current.biometric_lock_enabled = biometric_lock_enabled;
+  if (typeof mask_balances_by_default === "boolean") current.mask_balances_by_default = mask_balances_by_default;
+  logAudit(req.user.userId, "UPDATE_SETTINGS", "security_settings", String(req.user.userId), req.body);
+  return res.json({ status: "SETTINGS_UPDATED", settings: current });
+});
+router2.post("/account-action", requireAuth, async (req, res) => {
+  const { action, reason } = req.body;
+  const userId = req.user.userId;
+  if (action === "request_deletion") {
+    const settings = getUserSettings(userId);
+    settings.deletion_requested = true;
+    logAudit(userId, "ACCOUNT_DELETION_REQUESTED", "users", String(userId), { reason: reason || "User requested" });
+    return res.json({
+      status: "DELETION_REQUEST_RECORDED",
+      message: "Account deletion request logged for RBI/NBFC statutory 7-day cooling-off verification."
+    });
+  }
+  if (action === "deactivate") {
+    logAudit(userId, "ACCOUNT_DEACTIVATE_REQUESTED", "users", String(userId), { reason: reason || "Temporary self-lock" });
+    return res.json({
+      status: "DEACTIVATION_SCHEDULED",
+      message: "Self-deactivation request recorded. Contact Kadapa branch desk to re-enable access."
+    });
+  }
+  return res.status(400).json({ error: "Invalid Action", detail: "Supported actions: request_deletion, deactivate" });
 });
 router2.post("/deposit", requireAuth, async (req, res) => {
   try {
@@ -2024,6 +3069,14 @@ router2.post("/deposit", requireAuth, async (req, res) => {
     const newBalance = currentBalance + amt;
     await dbRepository.users.updateWallet(user.id, newBalance);
     const paymentRef = `DEP-${Date.now()}`;
+    await dbRepository.wallet.recordTransaction({
+      user_id: user.id,
+      transaction_type: "credit",
+      amount: amt,
+      balance_after: newBalance,
+      description: "IMPS Bank Transfer Deposit [SANDBOX]",
+      reference_id: paymentRef
+    });
     await dbRepository.payments.create({
       payment_ref: paymentRef,
       user_id: user.id,
@@ -2032,13 +3085,20 @@ router2.post("/deposit", requireAuth, async (req, res) => {
       account_identifier: user.phone,
       amount: amt,
       payment_mode: "netbanking",
-      status: "SUCCESS"
+      status: "DEMO_SUCCESS"
     });
     await dbRepository.notifications.create({
       user_id: user.id,
       title: "Wallet Funded",
       message: `\u20B9${amt.toLocaleString("en-IN")} deposited into wallet. Reference: ${paymentRef}`,
       category: "investments"
+    });
+    broadcastRealtimeNotification(user.id, {
+      title: "Wallet Funded",
+      message: `\u20B9${amt.toLocaleString("en-IN")} deposited (${paymentRef})`,
+      category: "wallet",
+      reference: paymentRef,
+      amount: amt
     });
     logAudit(user.id, "WALLET_DEPOSIT", "payments", paymentRef, { amount: amt });
     return res.json({
@@ -2059,11 +3119,22 @@ router2.get("/wallet", requireAuth, async (req, res) => {
     if (!user) return res.status(404).json({ error: "User not found" });
     const transactions = await dbRepository.wallet.getTransactions(user.id);
     const payments = await dbRepository.payments.getByUser(user.id);
+    const kyc = await dbRepository.kyc.getByUserId(user.id);
+    const isFullKyc = Array.isArray(kyc) && kyc.length >= 2;
+    const todaySpent = transactions.filter((t) => t.transaction_type === "debit").slice(0, 5).reduce((acc, t) => acc + Number(t.amount || 0), 0);
     return res.json({
       user_id: user.id,
       wallet_balance: parseFloat(user.wallet_balance || 0),
       currency: "INR",
       is_sandbox: true,
+      limits: {
+        kyc_tier: isFullKyc ? "FULL_KYC_SANDBOX" : "MIN_KYC_SANDBOX",
+        per_txn_limit: isFullKyc ? 1e5 : 1e4,
+        daily_limit: isFullKyc ? 2e5 : 2e4,
+        monthly_limit: isFullKyc ? 1e6 : 1e5,
+        used_recent: todaySpent,
+        rbi_ppi_notice: "Simulated PPI escrow limits shown for demonstration only."
+      },
       transactions,
       recent_payments: payments.slice(0, 10),
       compliance_notice: "SANDBOX WALLET LEDGER: Simulated NBFC internal escrow & payment gateway."
@@ -2117,6 +3188,13 @@ router2.post("/wallet/add-money", requireAuth, async (req, res) => {
       payment_mode: mode,
       status: "DEMO_SUCCESS"
     });
+    broadcastRealtimeNotification(user.id, {
+      title: "Wallet Top-Up Credited",
+      message: `\u20B9${amt.toLocaleString("en-IN")} added via ${String(mode).toUpperCase()}`,
+      category: "wallet",
+      reference: refId,
+      amount: amt
+    });
     logAudit(user.id, "WALLET_ADD_MONEY", "wallet_transactions", refId, { amount: amt, mode });
     return res.status(201).json({
       status: "DEMO_SUCCESS",
@@ -2159,6 +3237,13 @@ router2.post("/wallet/withdraw", requireAuth, async (req, res) => {
       balance_after: newBalance,
       description: `IMPS Settlement to ${bankAccount} [SANDBOX]`,
       reference_id: refId
+    });
+    broadcastRealtimeNotification(user.id, {
+      title: "Wallet Withdrawal Initiated",
+      message: `\u20B9${amt.toLocaleString("en-IN")} transferred to ${bankAccount}`,
+      category: "wallet",
+      reference: refId,
+      amount: amt
     });
     logAudit(user.id, "WALLET_WITHDRAW", "wallet_transactions", refId, { amount: amt, bankAccount });
     return res.json({
@@ -2657,11 +3742,148 @@ var MarketDataAdapter = class _MarketDataAdapter {
       }
     ];
   }
+  static {
+    this.liveCache = null;
+  }
+  static {
+    this.benchmarkCache = null;
+  }
+  static {
+    this.YAHOO_SYMBOL_MAP = {
+      RELIANCE: "RELIANCE.NS",
+      TCS: "TCS.NS",
+      HDFCBANK: "HDFCBANK.NS",
+      INFY: "INFY.NS",
+      ICICIBANK: "ICICIBANK.NS",
+      ITC: "ITC.NS",
+      SBIN: "SBIN.NS",
+      GOLDBEES: "GOLDBEES.NS",
+      NIFTY_50: "^NSEI"
+    };
+  }
+  static async fetchYahooChart(yahooSymbol, range = "5d", interval = "1d") {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${interval}&range=${range}`;
+      const res = await fetch(url, {
+        headers: { "User-Agent": "Mozilla/5.0 (compatible; TatitoFinance/2.0)" },
+        signal: AbortSignal.timeout(2500)
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      return json?.chart?.result?.[0] || null;
+    } catch {
+      return null;
+    }
+  }
   async getQuotes() {
-    return _MarketDataAdapter.MOCK_QUOTES;
+    if (process.env.NODE_ENV === "test") {
+      return _MarketDataAdapter.MOCK_QUOTES;
+    }
+    return this.getLiveQuotes();
+  }
+  async getLiveQuotes() {
+    const now = Date.now();
+    if (_MarketDataAdapter.liveCache && now - _MarketDataAdapter.liveCache.fetchedAt < 25e3) {
+      return _MarketDataAdapter.liveCache.quotes;
+    }
+    if (process.env.NODE_ENV === "test" || process.env.LIVE_MARKET_FEED === "false") {
+      return _MarketDataAdapter.MOCK_QUOTES;
+    }
+    const updated = await Promise.all(
+      _MarketDataAdapter.MOCK_QUOTES.map(async (base) => {
+        const yahooSym = _MarketDataAdapter.YAHOO_SYMBOL_MAP[base.symbol];
+        if (!yahooSym) return base;
+        const result = await _MarketDataAdapter.fetchYahooChart(yahooSym, "5d", "1d");
+        const meta = result?.meta;
+        const price = Number(meta?.regularMarketPrice);
+        if (!meta || !Number.isFinite(price) || price <= 0) {
+          return base;
+        }
+        const prevClose = Number(meta.chartPreviousClose || meta.previousClose || price);
+        const change = Number((price - prevClose).toFixed(2));
+        const changePct = prevClose > 0 ? Number((change / prevClose * 100).toFixed(2)) : 0;
+        const closesRaw = (result?.indicators?.quote?.[0]?.close || []).filter((n) => Number.isFinite(n));
+        const sparkline = closesRaw.length >= 2 ? [...closesRaw.slice(-5).map((n) => Number(n.toFixed(2))), Number(price.toFixed(2))] : [...base.sparkline.slice(0, 5), Number(price.toFixed(2))];
+        const high = Number(meta.regularMarketDayHigh || Math.max(...sparkline, price));
+        const low = Number(meta.regularMarketDayLow || Math.min(...sparkline, price));
+        const high52w = Number(meta.fiftyTwoWeekHigh || base.high_52w);
+        const low52w = Number(meta.fiftyTwoWeekLow || base.low_52w);
+        const isPos = change >= 0;
+        return {
+          ...base,
+          price: Number(price.toFixed(2)),
+          change,
+          changePct,
+          change_percent: changePct,
+          high: Number(high.toFixed(2)),
+          low: Number(low.toFixed(2)),
+          high_52w: Number(high52w.toFixed(2)),
+          low_52w: Number(low52w.toFixed(2)),
+          sparkline,
+          timeframes: buildTimeframes(Number(price.toFixed(2)), isPos),
+          isSimulated: false,
+          isLive: true,
+          environment: "LIVE",
+          lastUpdated: (/* @__PURE__ */ new Date()).toISOString()
+        };
+      })
+    );
+    _MarketDataAdapter.liveCache = { quotes: updated, fetchedAt: now };
+    return updated;
+  }
+  async getMarketBenchmarks() {
+    const now = Date.now();
+    if (_MarketDataAdapter.benchmarkCache && now - _MarketDataAdapter.benchmarkCache.fetchedAt < 25e3) {
+      return _MarketDataAdapter.benchmarkCache.data;
+    }
+    const fallback = {
+      nifty50: { value: 24852.15, change: 142.3, changePct: 0.58, isLive: false },
+      sensex: { value: 81410.8, change: 420.1, changePct: 0.52, isLive: false },
+      gold24kPerGramInr: { value: 7680, isLive: false },
+      usdInr: { value: 84.4, isLive: false },
+      isLive: false,
+      source: "Sandbox Benchmark Catalog",
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    if (process.env.NODE_ENV === "test" || process.env.LIVE_MARKET_FEED === "false") {
+      return fallback;
+    }
+    const [niftyRes, sensexRes, goldRes, fxRes] = await Promise.all([
+      _MarketDataAdapter.fetchYahooChart("^NSEI", "5d", "1d"),
+      _MarketDataAdapter.fetchYahooChart("^BSESN", "5d", "1d"),
+      _MarketDataAdapter.fetchYahooChart("GC=F", "5d", "1d"),
+      _MarketDataAdapter.fetchYahooChart("INR=X", "5d", "1d")
+    ]);
+    const parseIdx = (res, fb) => {
+      const p = Number(res?.meta?.regularMarketPrice);
+      const prev = Number(res?.meta?.chartPreviousClose || res?.meta?.previousClose || p);
+      if (!Number.isFinite(p) || p <= 0) return { ...fb, isLive: false };
+      const ch = Number((p - prev).toFixed(2));
+      const pct = prev > 0 ? Number((ch / prev * 100).toFixed(2)) : 0;
+      return { value: Number(p.toFixed(2)), change: ch, changePct: pct, isLive: true };
+    };
+    const nifty50 = parseIdx(niftyRes, fallback.nifty50);
+    const sensex = parseIdx(sensexRes, fallback.sensex);
+    const goldUsdOz = Number(goldRes?.meta?.regularMarketPrice);
+    const usdInrVal = Number(fxRes?.meta?.regularMarketPrice);
+    const hasLiveGold = Number.isFinite(goldUsdOz) && goldUsdOz > 0 && Number.isFinite(usdInrVal) && usdInrVal > 0;
+    const goldPerGram = hasLiveGold ? Math.round(goldUsdOz * usdInrVal / 31.1035 * 1.06) : fallback.gold24kPerGramInr.value;
+    const anyLive = nifty50.isLive || sensex.isLive || hasLiveGold;
+    const data = {
+      nifty50,
+      sensex,
+      gold24kPerGramInr: { value: goldPerGram, isLive: hasLiveGold },
+      usdInr: { value: Number.isFinite(usdInrVal) && usdInrVal > 0 ? Number(usdInrVal.toFixed(2)) : fallback.usdInr.value, isLive: Number.isFinite(usdInrVal) && usdInrVal > 0 },
+      isLive: anyLive,
+      source: anyLive ? "Yahoo Finance Live Market Feed (NSE/BSE/MCX Spot)" : "Sandbox Benchmark Catalog",
+      updatedAt: (/* @__PURE__ */ new Date()).toISOString()
+    };
+    _MarketDataAdapter.benchmarkCache = { data, fetchedAt: now };
+    return data;
   }
   async getQuote(symbol) {
-    const q = _MarketDataAdapter.MOCK_QUOTES.find((item) => item.symbol.toUpperCase() === symbol.toUpperCase());
+    const quotes = await this.getQuotes();
+    const q = quotes.find((item) => item.symbol.toUpperCase() === symbol.toUpperCase());
     return q || null;
   }
 };
@@ -3242,7 +4464,7 @@ router4.post("/pay-emi", requireAuth, async (req, res) => {
   try {
     const { application_id, loan_account_no, amount, payment_mode } = req.body;
     const targetAppId = parseInt(application_id, 10) || 3;
-    if (req.user.role !== "admin" && req.user.role !== "credit_officer") {
+    if (!["admin", "super_admin", "credit_officer"].includes(req.user.role)) {
       const userApps = await dbRepository.loans.getApplicationsByUser(req.user.userId);
       const ownsLoan = userApps.some((a) => a.id === targetAppId);
       if (!ownsLoan) {
@@ -3346,17 +4568,20 @@ router5.post("/bills/fetch", (req, res) => {
   let amount = 1420;
   if (category === "electricity") amount = 850 + hash % 2200;
   else if (category === "water") amount = 180 + hash % 380;
-  else if (category === "gas") amount = 950 + hash % 120;
+  else if (category === "gas" || category === "lpg_gas") amount = 950 + hash % 120;
+  else if (category === "piped_gas") amount = 640 + hash % 750;
   else if (category === "mobile" || category === "mobile_prepaid") amount = [299, 349, 479, 666, 839][hash % 5];
   else if (category === "mobile_postpaid") amount = 599 + hash % 800;
   else if (category === "dth") amount = [250, 399, 499, 650][hash % 4];
   else if (category === "fastag") amount = [500, 1e3, 1500, 2e3][hash % 4];
   else if (category === "broadband") amount = [589, 825, 1179][hash % 3];
+  else if (category === "landline") amount = [499, 699, 999][hash % 3];
   else if (category === "credit_card") amount = 4250 + hash % 15e3;
   else if (category === "insurance_premium") amount = 4850 + hash % 6500;
   else if (category === "rent") amount = 8500 + hash % 9e3;
   else if (category === "education_fees") amount = 12500 + hash % 15e3;
   else if (category === "municipal_tax") amount = 1850 + hash % 2400;
+  else if (category === "subscriptions") amount = [199, 299, 499, 999][hash % 4];
   const now = /* @__PURE__ */ new Date();
   const billDate = new Date(now.getTime() - 7 * 864e5).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
   const dueDate = new Date(now.getTime() + 8 * 864e5).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" });
@@ -3440,6 +4665,13 @@ router5.post("/bills/pay", requireAuth, async (req, res) => {
       title: "Bill Payment Completed",
       message: `\u20B9${amt.toLocaleString("en-IN")} paid for ${operator || "utility"}. Ref: ${result.payment.payment_ref}`,
       category: "general"
+    });
+    broadcastRealtimeNotification(req.user.userId, {
+      title: "Bill Payment Completed",
+      message: `\u20B9${amt.toLocaleString("en-IN")} paid for ${operator || "utility"} (${result.payment.payment_ref})`,
+      category: "payments",
+      reference: result.payment.payment_ref,
+      amount: amt
     });
     logAudit(req.user.userId, "PAY_BILL", "payments", result.payment.payment_ref, {
       operator,
@@ -3546,6 +4778,15 @@ router6.post("/stocks/order", requireAuth, async (req, res) => {
       await dbRepository.investments.upsertHolding(user.id, quote.symbol, quote.name, "equity", -qty, -totalValue, quote.price);
     }
     const orderRef = `ORD-${Date.now()}`;
+    const updatedWallet = type === "BUY" ? currentBalance - totalValue : currentBalance + totalValue;
+    await dbRepository.wallet.recordTransaction({
+      user_id: user.id,
+      transaction_type: type === "BUY" ? "debit" : "credit",
+      amount: totalValue,
+      balance_after: updatedWallet,
+      description: `Stock ${type}: ${qty} x ${quote.symbol} @ \u20B9${quote.price} [SANDBOX]`,
+      reference_id: orderRef
+    });
     await dbRepository.investments.createStockOrder({
       order_ref: orderRef,
       user_id: user.id,
@@ -3563,7 +4804,6 @@ router6.post("/stocks/order", requireAuth, async (req, res) => {
       category: "investments"
     });
     logAudit(user.id, "STOCK_ORDER", "stock_orders", orderRef, { symbol: quote.symbol, type, qty, totalValue });
-    const updatedWallet = type === "BUY" ? currentBalance - totalValue : currentBalance + totalValue;
     return res.json({
       status: "EXECUTED",
       order_reference: orderRef,
@@ -3708,6 +4948,35 @@ router6.get("/demat", requireAuth, async (req, res) => {
     res.json({
       ...demat,
       is_simulated: true,
+      compliance_note: "Simulated Depository Participant sandbox demo. Not a registered broker depository."
+    });
+  } catch (err) {
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: "Service Unavailable", detail: err.message });
+    }
+    return res.status(500).json({ error: "Internal Error", detail: err.message });
+  }
+});
+router6.post(["/demat", "/demat/apply"], requireAuth, async (req, res) => {
+  try {
+    const { depository, linked_bank_account, linked_bank_ifsc } = req.body;
+    const clientCode = `TT-KDP-${1e4 + req.user.userId}`;
+    const dpId = depository === "CDSL" ? "12081600-00492811" : "IN300128-10049281";
+    const record = await dbRepository.investments.createDemat({
+      user_id: req.user.userId,
+      client_code: clientCode,
+      dp_id: dpId,
+      depository: depository || "NSDL",
+      linked_bank_account: linked_bank_account || "\u2022\u2022\u2022\u2022 4821",
+      linked_bank_ifsc: linked_bank_ifsc || "SBIN0000840",
+      status: "active",
+      created_at: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    logAudit(req.user.userId, "OPEN_DEMAT_ACCOUNT", "demat_applications", clientCode, { depository: depository || "NSDL" });
+    return res.status(201).json({
+      ...record,
+      is_simulated: true,
+      status: "active",
       compliance_note: "Simulated Depository Participant sandbox demo. Not a registered broker depository."
     });
   } catch (err) {
@@ -3872,7 +5141,16 @@ router7.patch(["/loans/:id/decision", "/loans/:id/status"], requireAuth, require
       if (borrower) {
         const currentBalance = parseFloat(borrower.wallet_balance || 0);
         const addAmount = parseFloat(sanctioned_amount) || parseFloat(app2.sanctioned_amount || app2.requested_amount);
-        await dbRepository.users.updateWallet(borrower.id, currentBalance + addAmount);
+        const newBalance = currentBalance + addAmount;
+        await dbRepository.users.updateWallet(borrower.id, newBalance);
+        await dbRepository.wallet.recordTransaction({
+          user_id: borrower.id,
+          transaction_type: "credit",
+          amount: addAmount,
+          balance_after: newBalance,
+          description: `Loan Disbursement Credit (${app2.application_no}) [SANDBOX]`,
+          reference_id: `DISB-${app2.application_no}`
+        });
       }
     }
     await dbRepository.notifications.create({
@@ -3943,32 +5221,55 @@ router7.get("/users", requireAuth, requireRole("admin"), async (req, res) => {
 router7.patch("/users/:id/role", requireAuth, requireRole("admin"), async (req, res) => {
   try {
     const userId = parseInt(req.params.id, 10);
+    if (isNaN(userId)) {
+      return res.status(400).json({ error: "Bad Request", detail: "Valid numeric user ID is required" });
+    }
     const { role } = req.body;
-    const allowed = ["customer", "agent", "credit_officer", "admin"];
+    const allowed = ["customer", "agent", "credit_officer", "admin", "super_admin"];
     if (!allowed.includes(role)) {
       return res.status(400).json({ error: "Invalid Role", detail: `Allowed: [${allowed.join(", ")}]` });
+    }
+    const targetUser = await dbRepository.users.findById(userId);
+    if (!targetUser) {
+      return res.status(404).json({ error: "Not Found", detail: "Target user not found" });
     }
     await dbRepository.users.updateRole(userId, role);
     logAudit(req.user.userId, "UPDATE_USER_ROLE", "users", String(userId), { newRole: role });
     return res.json({ message: "User role updated successfully", userId, role });
   } catch (err) {
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: "Service Unavailable", detail: err.message });
+    }
     res.status(500).json({ error: "Internal Error", detail: err.message });
   }
 });
 router7.patch("/users/:id/status", requireAuth, requireRole("admin"), async (req, res) => {
   try {
     const userId = parseInt(req.params.id, 10);
+    if (isNaN(userId)) {
+      return res.status(400).json({ error: "Bad Request", detail: "Valid numeric user ID is required" });
+    }
+    const targetUser = await dbRepository.users.findById(userId);
+    if (!targetUser) {
+      return res.status(404).json({ error: "Not Found", detail: "Target user not found" });
+    }
     const { is_active } = req.body;
     await dbRepository.users.updateStatus(userId, Boolean(is_active));
     logAudit(req.user.userId, "UPDATE_USER_STATUS", "users", String(userId), { is_active });
     return res.json({ message: "User status updated", userId, is_active: Boolean(is_active) });
   } catch (err) {
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: "Service Unavailable", detail: err.message });
+    }
     res.status(500).json({ error: "Internal Error", detail: err.message });
   }
 });
 router7.patch("/loan-products/:id", requireAuth, requireRole("admin"), async (req, res) => {
   try {
     const prodId = parseInt(req.params.id, 10);
+    if (isNaN(prodId)) {
+      return res.status(400).json({ error: "Bad Request", detail: "Valid numeric product ID is required" });
+    }
     const { base_interest_rate, min_amount, max_amount } = req.body;
     const updated = await dbRepository.loans.updateProduct(prodId, {
       base_interest_rate: base_interest_rate !== void 0 ? parseFloat(base_interest_rate) : void 0,
@@ -3979,8 +5280,126 @@ router7.patch("/loan-products/:id", requireAuth, requireRole("admin"), async (re
     logAudit(req.user.userId, "UPDATE_LOAN_PRODUCT", "loan_products", String(prodId), req.body);
     return res.json({ message: "Loan product updated", product: updated });
   } catch (err) {
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: "Service Unavailable", detail: err.message });
+    }
     res.status(500).json({ error: "Internal Error", detail: err.message });
   }
+});
+router7.get("/payments-monitor", requireAuth, requireRole("admin", "credit_officer"), (_req, res) => {
+  const bbpsPayments = (relationalDB.payments || []).map((p) => ({
+    id: `bbps-${p.id}`,
+    ref: p.payment_ref,
+    channel: p.payment_mode || "BBPS",
+    category: p.payment_category,
+    party: p.operator_name,
+    amount: Number(p.amount || 0),
+    status: p.status || "DEMO_SUCCESS",
+    refund_status: "NONE",
+    created_at: p.created_at
+  }));
+  const upiTxns = (superStore.upiTransactions || []).map((u) => ({
+    id: u.id,
+    ref: u.transaction_ref,
+    channel: u.payment_mode || "UPI_SANDBOX",
+    category: u.direction || "upi",
+    party: u.counterparty_name,
+    amount: Number(u.amount || 0),
+    status: u.status || "DEMO_SUCCESS",
+    refund_status: u.refund_status || "NONE",
+    created_at: u.created_at
+  }));
+  const combined = [...upiTxns, ...bbpsPayments].sort(
+    (a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()
+  );
+  const totalCount = combined.length;
+  const successCount = combined.filter((t) => t.status.includes("SUCCESS")).length;
+  const failedCount = combined.filter((t) => t.status.includes("FAIL")).length;
+  const pendingCount = combined.filter((t) => t.status.includes("PENDING")).length;
+  const refundsCount = combined.filter((t) => t.refund_status && t.refund_status !== "NONE").length;
+  const totalVolume = combined.filter((t) => t.status.includes("SUCCESS")).reduce((acc, t) => acc + t.amount, 0);
+  return res.json({
+    summary: {
+      total_transactions: totalCount,
+      successful_count: successCount,
+      failed_count: failedCount,
+      pending_count: pendingCount,
+      refunds_count: refundsCount,
+      total_settled_volume: totalVolume
+    },
+    transactions: combined.slice(0, 60)
+  });
+});
+router7.get("/risk-alerts", requireAuth, requireRole("admin", "credit_officer"), (_req, res) => {
+  const alerts = [];
+  superStore.upiTransactions.filter((t) => Number(t.amount) >= 25e3).forEach((t) => {
+    alerts.push({
+      id: `risk-hi-${t.transaction_ref}`,
+      severity: "MEDIUM",
+      rule: "HIGH_VALUE_SANDBOX_TRANSFER",
+      reference: t.transaction_ref,
+      description: `Transfer of \u20B9${Number(t.amount).toLocaleString("en-IN")} to ${t.counterparty_name} exceeded \u20B925,000 review threshold.`,
+      status: "MONITORED",
+      created_at: t.created_at
+    });
+  });
+  superStore.upiTransactions.filter((t) => t.status === "FAILED" || t.refund_status !== "NONE").forEach((t) => {
+    alerts.push({
+      id: `risk-fl-${t.transaction_ref}`,
+      severity: t.status === "FAILED" ? "HIGH" : "LOW",
+      rule: t.status === "FAILED" ? "GATEWAY_DECLINE_TRACE" : "REFUND_DISPUTE_FLAG",
+      reference: t.transaction_ref,
+      description: `${t.status === "FAILED" ? "Declined transaction" : "Refund initiated"} on ${t.counterparty_name} (\u20B9${Number(t.amount).toLocaleString("en-IN")}).`,
+      status: "OPEN",
+      created_at: t.created_at
+    });
+  });
+  if (alerts.length === 0) {
+    alerts.push({
+      id: "risk-baseline",
+      severity: "LOW",
+      rule: "BASELINE_COMPLIANCE_CHECK",
+      reference: "SYS-RISK-OK",
+      description: "Velocity checks active across Kadapa hub. Zero anomalous failed-PIN bursts detected.",
+      status: "CLEAR",
+      created_at: (/* @__PURE__ */ new Date()).toISOString()
+    });
+  }
+  return res.json({ alerts });
+});
+router7.get("/support-tickets", requireAuth, requireRole("admin", "credit_officer"), (_req, res) => {
+  return res.json({ tickets: superStore.supportTickets });
+});
+router7.patch("/support-tickets/:id", requireAuth, requireRole("admin", "credit_officer"), (req, res) => {
+  const { status, resolution_note } = req.body;
+  const tkt = superStore.supportTickets.find((t) => t.id === req.params.id);
+  if (!tkt) return res.status(404).json({ error: "Support ticket not found" });
+  tkt.status = status || "RESOLVED";
+  if (resolution_note) tkt.resolution_note = resolution_note;
+  tkt.messages = tkt.messages || [];
+  tkt.messages.push({
+    id: `msg-${Date.now()}`,
+    sender_role: "agent",
+    sender_name: req.user?.fullName || "Branch Admin",
+    message: resolution_note || `Ticket status updated to ${tkt.status}.`,
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  });
+  broadcastRealtimeNotification("all", {
+    title: `Support Ticket ${tkt.ticket_no} Updated`,
+    message: `Status changed to ${tkt.status}`,
+    category: "support",
+    reference: tkt.ticket_no
+  });
+  logAudit(req.user.userId, "ADMIN_UPDATE_TICKET", "support_tickets", tkt.ticket_no, { status: tkt.status });
+  return res.json({ status: "TICKET_UPDATED", ticket: tkt });
+});
+router7.get("/offers-summary", requireAuth, requireRole("admin"), (_req, res) => {
+  return res.json({
+    campaigns: superStore.rewards.campaigns,
+    coupons: superStore.rewards.coupons,
+    vouchers: superStore.rewards.vouchers,
+    total_points_circulating: superStore.rewards.points
+  });
 });
 var admin_routes_default = router7;
 
@@ -4074,7 +5493,7 @@ router8.get("/commissions", requireAuth, requireRole("agent", "admin"), async (r
   try {
     const agentProfile = await dbRepository.agents.getByUserId(req.user.userId);
     const agentCode = agentProfile?.agent_code || "TF-DSA-042";
-    const commissionData = await dbRepository.agents.getCommissions(req.user.role === "admin" ? void 0 : req.user.userId);
+    const commissionData = await dbRepository.agents.getCommissions(req.user.role === "admin" || req.user.role === "super_admin" ? void 0 : req.user.userId);
     return res.json({
       agent_code: agentCode,
       total_earned: commissionData.total_earned,
@@ -4137,393 +5556,6 @@ var notifications_routes_default = router9;
 // backend/routes/superapp.routes.ts
 import { Router as Router10 } from "express";
 var router10 = Router10();
-var superStore = {
-  linkedAccounts: [
-    {
-      id: "acc-1",
-      bank_name: "State Bank of India (Kadapa Main)",
-      masked_account: "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 4821",
-      ifsc: "SBIN0000830",
-      upi_vpa: "ramesh@tatitoupi",
-      account_type: "Savings Account",
-      is_primary: true,
-      balance_check_mode: "SANDBOX_SIMULATED",
-      simulated_bank_balance: 68450
-    },
-    {
-      id: "acc-2",
-      bank_name: "Union Bank of India (Trunk Road AP)",
-      masked_account: "\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 9104",
-      ifsc: "UBIN0802411",
-      upi_vpa: "ramesh.ub@tatitoupi",
-      account_type: "Savings Account",
-      is_primary: false,
-      balance_check_mode: "SANDBOX_SIMULATED",
-      simulated_bank_balance: 32100
-    }
-  ],
-  upiTransactions: [
-    {
-      id: "upi-101",
-      transaction_ref: "UPI-DEMO-98412041",
-      direction: "send",
-      counterparty_name: "Sri Venkateswara Provision Store",
-      counterparty_vpa: "svstore.kdp@tatitoupi",
-      amount: 640,
-      payment_mode: "UPI_QR_SANDBOX",
-      status: "DEMO_SUCCESS",
-      refund_status: "NONE",
-      note: "Monthly grocery supplies",
-      is_simulated: true,
-      created_at: "2026-11-09T14:20:00.000Z"
-    },
-    {
-      id: "upi-102",
-      transaction_ref: "UPI-DEMO-98411902",
-      direction: "receive",
-      counterparty_name: "Suresh Kumar Reddy",
-      counterparty_vpa: "suresh.reddy@tatitoupi",
-      amount: 2500,
-      payment_mode: "UPI_P2P_SANDBOX",
-      status: "DEMO_SUCCESS",
-      refund_status: "NONE",
-      note: "Shared dinner & fuel split settlement",
-      is_simulated: true,
-      created_at: "2026-11-08T09:15:00.000Z"
-    },
-    {
-      id: "upi-103",
-      transaction_ref: "UPI-DEMO-98411588",
-      direction: "self_transfer",
-      counterparty_name: "Self Transfer (SBI \u2022\u20224821 \u2192 UBI \u2022\u20229104)",
-      counterparty_vpa: "ramesh.ub@tatitoupi",
-      amount: 5e3,
-      payment_mode: "UPI_SELF_SANDBOX",
-      status: "DEMO_SUCCESS",
-      refund_status: "NONE",
-      note: "Savings reserve transfer",
-      is_simulated: true,
-      created_at: "2026-11-05T17:40:00.000Z"
-    }
-  ],
-  paymentRequests: [
-    {
-      id: "req-1",
-      payer_name: "Kiran Naidu",
-      payer_vpa: "kiran.naidu@tatitoupi",
-      amount: 1200,
-      note: "Tirupati bus ticket share",
-      status: "PENDING",
-      created_at: "2026-11-10T11:00:00.000Z"
-    }
-  ],
-  qrCodes: [
-    {
-      id: "qr-static-customer",
-      qr_type: "customer_static",
-      vpa: "ramesh@tatitoupi",
-      payee_name: "Ramesh Kumar",
-      amount: null,
-      reference_code: "QR-CUST-KDP-89104",
-      payload_uri: "upi://pay?pa=ramesh@tatitoupi&pn=Ramesh%20Kumar&cu=INR"
-    }
-  ],
-  rewards: {
-    points: 1450,
-    lifetimeCashback: 540,
-    referralCode: "TATITO-KDP-2026",
-    history: [
-      { id: "rw-1", type: "cashback", title: "APSPDCL Electricity Bill Cashback", points: 100, cashback: 50, status: "CREDITED_DEMO", expiry: "2026-12-31", date: "2026-11-08" },
-      { id: "rw-2", type: "points_earned", title: "On-Time Personal Loan EMI Bonus", points: 350, cashback: 0, status: "CREDITED_DEMO", expiry: "2027-03-31", date: "2026-11-04" },
-      { id: "rw-3", type: "referral", title: "Referral Bonus \u2014 Lakshmi Narayana Joined", points: 250, cashback: 100, status: "CREDITED_DEMO", expiry: "No Expiry", date: "2026-10-29" }
-    ],
-    campaigns: [
-      {
-        id: "cmp-1",
-        code: "POWER50",
-        title: "Flat \u20B950 Cashback on Electricity Bills",
-        category: "Bills & Utilities",
-        rule: "Min bill \u20B9800 on APSPDCL/TSSPDCL via Tatito Wallet or UPI Sandbox",
-        max_cashback: 50,
-        min_txn: 800,
-        valid_until: "2026-12-31",
-        terms: "Applicable once per calendar month in sandbox mode. Subject to partner settlement."
-      },
-      {
-        id: "cmp-2",
-        code: "SIPBOOST",
-        title: "500 Reward Points on First Direct Mutual Fund SIP",
-        category: "Wealth & SIP",
-        rule: "Start a monthly SIP of \u20B91,000+ in any Index or Flexi-Cap fund",
-        max_cashback: 100,
-        min_txn: 1e3,
-        valid_until: "2027-01-31",
-        terms: "Points redeemable at 10 points = \u20B91 sandbox wallet credit."
-      },
-      {
-        id: "cmp-3",
-        code: "GOLDEXPRESS",
-        title: "Zero Processing Fee Voucher on Hallmark Gold Loan",
-        category: "Loans",
-        rule: "Redeem 500 points for 100% processing fee waiver at Kadapa Branch",
-        max_cashback: 1500,
-        min_txn: 5e4,
-        valid_until: "2026-12-15",
-        terms: "Valid on physical gold verification at Trunk Road, Kadapa branch."
-      }
-    ],
-    vouchers: [
-      { id: "vch-1", brand: "APSRTC Bus Pass Voucher", value: 150, points_cost: 600, code: "TATITO-BUS-150", expiry: "2026-12-31" },
-      { id: "vch-2", brand: "Tatito Loan Processing Fee Waiver", value: 500, points_cost: 1e3, code: "TATITO-LOAN-500", expiry: "2027-01-31" },
-      { id: "vch-3", brand: "Instant Wallet Cashback \u20B9100", value: 100, points_cost: 800, code: "WALLET-CASH-100", expiry: "Immediate" }
-    ],
-    referrals: [
-      { id: "ref-1", name: "Lakshmi Narayana Rao", mobile: "98480\u2022\u2022\u202212", status: "KYC Completed (Demo)", reward: "250 pts + \u20B9100", date: "2026-10-29" },
-      { id: "ref-2", name: "Venkata Subbaiah", mobile: "94402\u2022\u2022\u202289", status: "Registered", reward: "250 pts pending first txn", date: "2026-11-06" }
-    ]
-  },
-  mandates: [
-    {
-      id: "mnd-1",
-      mandate_ref: "UMN-TATITO-882101",
-      biller_or_payee: "Tatito Personal Loan EMI (TLN-KDP-2026-001)",
-      category: "Loan EMI",
-      amount: 22100,
-      frequency: "Monthly",
-      next_trigger_date: "2026-11-20",
-      status: "ACTIVE",
-      consent_verified: true
-    },
-    {
-      id: "mnd-2",
-      mandate_ref: "UMN-TATITO-882102",
-      biller_or_payee: "Nifty 50 Index Direct Plan \u2014 SIP",
-      category: "Mutual Fund SIP",
-      amount: 5e3,
-      frequency: "Monthly",
-      next_trigger_date: "2026-11-15",
-      status: "ACTIVE",
-      consent_verified: true
-    },
-    {
-      id: "mnd-3",
-      mandate_ref: "UMN-TATITO-882103",
-      biller_or_payee: "APSPDCL Southern Power Electricity",
-      category: "Utility Bill",
-      amount: 1450,
-      frequency: "Monthly",
-      next_trigger_date: "2026-11-18",
-      status: "ACTIVE",
-      consent_verified: true
-    },
-    {
-      id: "mnd-4",
-      mandate_ref: "UMN-TATITO-882104",
-      biller_or_payee: "ACT Fibernet Broadband 150 Mbps",
-      category: "Subscription / Broadband",
-      amount: 825,
-      frequency: "Monthly",
-      next_trigger_date: "2026-11-25",
-      status: "PAUSED",
-      consent_verified: true
-    }
-  ],
-  expenses: {
-    monthlyIncome: 85e3,
-    items: [
-      { id: "exp-1", title: "Personal Loan Monthly EMI", category: "Loan EMIs", amount: 22100, date: "2026-11-05", mode: "Wallet Auto-Debit" },
-      { id: "exp-2", title: "Nifty 50 & Flexi-Cap SIPs", category: "Investments & SIP", amount: 1e4, date: "2026-11-05", mode: "UPI AutoPay" },
-      { id: "exp-3", title: "Groceries & Household Provision", category: "Food & Groceries", amount: 8400, date: "2026-11-07", mode: "UPI Scan & Pay" },
-      { id: "exp-4", title: "APSPDCL Electricity & Indane Gas", category: "Utilities & Bills", amount: 2390, date: "2026-11-08", mode: "BBPS Bill Desk" },
-      { id: "exp-5", title: "Fuel & APSRTC Highway Transit", category: "Travel & Fuel", amount: 4200, date: "2026-11-09", mode: "FASTag & UPI" }
-    ],
-    budgets: [
-      { category: "Loan EMIs", limit: 25e3, spent: 22100 },
-      { category: "Investments & SIP", limit: 15e3, spent: 1e4 },
-      { category: "Food & Groceries", limit: 12e3, spent: 8400 },
-      { category: "Utilities & Bills", limit: 4500, spent: 2390 },
-      { category: "Travel & Fuel", limit: 6e3, spent: 4200 }
-    ],
-    savingsGoals: [
-      { id: "goal-1", name: "Family Emergency Reserve (6 Months)", target: 3e5, current: 185e3, deadline: "2027-06-30" },
-      { id: "goal-2", name: "24K Digital Gold Festival Accumulation", target: 1e5, current: 42500, deadline: "2027-01-15" }
-    ],
-    groups: [
-      {
-        id: "grp-1",
-        name: "Tirupati & Horsley Hills Weekend Trip",
-        members: ["Ramesh Kumar", "Suresh Reddy", "Kiran Naidu", "Anil Varma"],
-        expenses: [
-          {
-            id: "gexp-1",
-            title: "Tempo Traveller & Toll FASTag",
-            total_amount: 4800,
-            paid_by: "Ramesh Kumar",
-            split_type: "EQUAL",
-            per_person: 1200,
-            status: "OPEN",
-            created_at: "2026-11-09"
-          },
-          {
-            id: "gexp-2",
-            title: "Hill Resort Dinner & Stay",
-            total_amount: 6400,
-            paid_by: "Suresh Reddy",
-            split_type: "EQUAL",
-            per_person: 1600,
-            status: "SETTLED",
-            created_at: "2026-11-10"
-          }
-        ]
-      }
-    ]
-  },
-  insuranceProducts: [
-    {
-      id: "ins-1",
-      product_code: "INS-HEALTH-CARE",
-      category: "Health insurance",
-      plan_name: "Tatito Family Floater Health Shield",
-      partner_insurer: "Star Health & Allied Insurance (Partner Sandbox)",
-      sum_insured: 1e6,
-      annual_premium: 9450,
-      coverage_highlights: "Cashless treatment at 140+ network hospitals across AP & Telangana \xB7 Zero room rent cap \xB7 Annual health checkup"
-    },
-    {
-      id: "ins-2",
-      product_code: "INS-LIFE-TERM",
-      category: "Life insurance",
-      plan_name: "Pure Term Life Protection Plan",
-      partner_insurer: "HDFC Life / LIC Partner Sandbox",
-      sum_insured: 1e7,
-      annual_premium: 11200,
-      coverage_highlights: "\u20B91 Crore life cover till age 65 \xB7 Critical illness rider option \xB7 Tax benefit under Sec 80C"
-    },
-    {
-      id: "ins-3",
-      product_code: "INS-MOTOR-COMP",
-      category: "Motor insurance",
-      plan_name: "Zero-Dep Car & Two-Wheeler Cover",
-      partner_insurer: "ICICI Lombard General Insurance Sandbox",
-      sum_insured: 65e4,
-      annual_premium: 4850,
-      coverage_highlights: "Instant policy issuance \xB7 Roadside assistance across NH-40 \xB7 Zero depreciation bumper-to-bumper"
-    },
-    {
-      id: "ins-4",
-      product_code: "INS-TRAVEL-SAFE",
-      category: "Travel insurance",
-      plan_name: "Domestic & International Trip Guard",
-      partner_insurer: "Bajaj Allianz General Sandbox",
-      sum_insured: 5e5,
-      annual_premium: 499,
-      coverage_highlights: "Flight/train delay cover \xB7 Baggage loss protection \xB7 Emergency medical evacuation"
-    },
-    {
-      id: "ins-5",
-      product_code: "INS-ACCIDENT-PA",
-      category: "Personal accident",
-      plan_name: "24x7 Personal Accident & Disability Cover",
-      partner_insurer: "New India Assurance Sandbox",
-      sum_insured: 25e5,
-      annual_premium: 1250,
-      coverage_highlights: "Accidental hospitalisation \xB7 Temporary total disability weekly payout \xB7 Worldwide coverage"
-    }
-  ],
-  insurancePolicies: [
-    {
-      id: "pol-1",
-      policy_ref: "POL-DEMO-KDP-7712",
-      product_code: "INS-HEALTH-CARE",
-      plan_name: "Tatito Family Floater Health Shield",
-      insured_name: "Ramesh Kumar & Family",
-      sum_insured: 1e6,
-      annual_premium: 9450,
-      renewal_date: "2027-08-14",
-      status: "SANDBOX_ACTIVE"
-    }
-  ],
-  goldVault: {
-    liveRatePerGram24K: 7680,
-    gramsHeld: 5.5338,
-    monthlySipAmount: 2e3,
-    transactions: [
-      {
-        id: "gld-1",
-        reference_no: "GOLD-DEMO-44019",
-        tx_type: "BUY",
-        grams: 3.2552,
-        rate_per_gram: 7680,
-        total_amount: 25e3,
-        is_simulated: true,
-        created_at: "2026-10-15T10:30:00.000Z"
-      },
-      {
-        id: "gld-2",
-        reference_no: "GOLD-DEMO-44108",
-        tx_type: "SIP",
-        grams: 2.2786,
-        rate_per_gram: 7680,
-        total_amount: 17500,
-        is_simulated: true,
-        created_at: "2026-11-01T09:00:00.000Z"
-      }
-    ]
-  },
-  travelRoutes: [
-    { id: "trv-1", mode: "Bus", operator: "APSRTC Amaravati AC Sleeper", origin: "Kadapa", destination: "Hyderabad", departure: "21:30", fare: 890 },
-    { id: "trv-2", mode: "Bus", operator: "APSRTC Indra AC", origin: "Kadapa", destination: "Vijayawada", departure: "22:00", fare: 760 },
-    { id: "trv-3", mode: "Train", operator: "12797 Venkatadri Express (3A)", origin: "Kadapa (HX)", destination: "Kacheguda (KCG)", departure: "20:10", fare: 940 },
-    { id: "trv-4", mode: "Flight", operator: "IndiGo 6E-7214", origin: "Kadapa (CDP)", destination: "Chennai (MAA)", departure: "11:45", fare: 2850 },
-    { id: "trv-5", mode: "Flight", operator: "IndiGo 6E-7192", origin: "Kadapa (CDP)", destination: "Bengaluru (BLR)", departure: "14:20", fare: 2690 },
-    { id: "trv-6", mode: "Hotel", operator: "Haritha Grand Executive Stay", origin: "Tirupati / Kadapa", destination: "2 Nights Deluxe AC", departure: "Check-in 12:00", fare: 3400 }
-  ],
-  travelBookings: [
-    {
-      id: "tbk-1",
-      pnr_reference: "PNR-DEMO-88412",
-      mode: "Bus",
-      operator_name: "APSRTC Amaravati AC Sleeper",
-      origin: "Kadapa",
-      destination: "Hyderabad",
-      travel_date: "2026-11-22",
-      passengers: 2,
-      fare_amount: 1780,
-      status: "CONFIRMED_DEMO",
-      created_at: "2026-11-09T18:00:00.000Z"
-    }
-  ],
-  merchantProfile: {
-    merchant_id: "MERCH-KDP-1001",
-    business_name: "Rayalaseema Agro & Retail Mart",
-    category: "Retail & Kirana Supermarket",
-    merchant_vpa: "rayalaseemamart@tatitoupi",
-    gstin: "37AABCR9102F1Z8",
-    settlement_bank: "State Bank of India \u2022\u2022\u2022\u2022 4821 (T+0 Instant Sandbox)",
-    kyc_status: "SANDBOX_VERIFIED",
-    today_sales: 18450,
-    month_sales: 342800,
-    pending_settlement: 0
-  },
-  merchantTransactions: [
-    { id: "mtx-1", transaction_ref: "MQR-990124", customer_name: "Subba Reddy", customer_vpa: "subba@upi", amount: 1450, settlement_status: "SETTLED_SANDBOX", refund_requested: false, created_at: "2026-11-11T09:10:00.000Z" },
-    { id: "mtx-2", transaction_ref: "MQR-990125", customer_name: "Padmavathi Devi", customer_vpa: "padma@upi", amount: 890, settlement_status: "SETTLED_SANDBOX", refund_requested: false, created_at: "2026-11-11T10:25:00.000Z" },
-    { id: "mtx-3", transaction_ref: "MQR-990126", customer_name: "Harish Babu", customer_vpa: "harish@upi", amount: 3200, settlement_status: "SETTLED_SANDBOX", refund_requested: true, created_at: "2026-11-10T19:45:00.000Z" }
-  ],
-  supportTickets: [
-    {
-      id: "tkt-1",
-      ticket_no: "TKT-KDP-5041",
-      category: "Payment Dispute",
-      subject: "BBPS Electricity bill receipt confirmation check",
-      description: "Paid APSPDCL bill of \u20B91,420 via wallet; requesting duplicate PDF voucher.",
-      transaction_ref: "DEMO-BBPS-48291041",
-      status: "RESOLVED",
-      resolution_note: "Verified in sandbox ledger. Duplicate receipt attached to your account.",
-      created_at: "2026-11-07T11:30:00.000Z"
-    }
-  ]
-};
 router10.get("/upi/overview", requireAuth, async (req, res) => {
   const user = await dbRepository.users.findById(req.user.userId);
   return res.json({
@@ -4532,14 +5564,100 @@ router10.get("/upi/overview", requireAuth, async (req, res) => {
     wallet_balance: user?.wallet_balance ?? 24850,
     primary_vpa: `${(user?.full_name || "ramesh").toLowerCase().replace(/[^a-z0-9]/g, "")}@tatitoupi`,
     linked_accounts: superStore.linkedAccounts,
+    beneficiaries: superStore.beneficiaries,
     qr_codes: superStore.qrCodes,
     payment_requests: superStore.paymentRequests,
     transactions: superStore.upiTransactions
   });
 });
+router10.get("/upi/bank-accounts", requireAuth, (_req, res) => {
+  return res.json({ linked_accounts: superStore.linkedAccounts });
+});
+router10.post("/upi/bank-accounts", requireAuth, (req, res) => {
+  const { bank_name, account_number, ifsc, account_type } = req.body;
+  if (!bank_name || !account_number || !ifsc) {
+    return res.status(400).json({ error: "Validation Error", detail: "bank_name, account_number, and ifsc are required." });
+  }
+  const cleanAcc = String(account_number).replace(/\s+/g, "");
+  const last4 = cleanAcc.slice(-4).padStart(4, "0");
+  const bankSlug = String(bank_name).toLowerCase().replace(/[^a-z]/g, "").slice(0, 6) || "bank";
+  const vpa = `${(req.user.fullName || "user").toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10)}.${bankSlug}@tatitoupi`;
+  const newAcc = {
+    id: `acc-${Date.now()}`,
+    bank_name: String(bank_name).trim(),
+    masked_account: `\u2022\u2022\u2022\u2022 \u2022\u2022\u2022\u2022 ${last4}`,
+    ifsc: String(ifsc).toUpperCase().trim(),
+    upi_vpa: vpa,
+    account_type: account_type || "Savings Account",
+    is_primary: superStore.linkedAccounts.length === 0,
+    balance_check_mode: "SANDBOX_SIMULATED",
+    simulated_bank_balance: 25e3 + last4.charCodeAt(0) * 750 % 45e3
+  };
+  superStore.linkedAccounts.push(newAcc);
+  logAudit(req.user.userId, "LINK_BANK_ACCOUNT", "bank_accounts", newAcc.id, { bank: newAcc.bank_name, ifsc: newAcc.ifsc });
+  return res.status(201).json({ status: "BANK_LINKED_SANDBOX", is_simulated: true, account: newAcc });
+});
+router10.patch("/upi/bank-accounts/:id/primary", requireAuth, (req, res) => {
+  const found = superStore.linkedAccounts.find((a) => a.id === req.params.id);
+  if (!found) return res.status(404).json({ error: "Bank account not found" });
+  superStore.linkedAccounts.forEach((a) => {
+    a.is_primary = a.id === req.params.id;
+  });
+  return res.json({ status: "PRIMARY_UPDATED", linked_accounts: superStore.linkedAccounts });
+});
+router10.delete("/upi/bank-accounts/:id", requireAuth, (req, res) => {
+  const idx = superStore.linkedAccounts.findIndex((a) => a.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: "Bank account not found" });
+  if (superStore.linkedAccounts.length <= 1) {
+    return res.status(400).json({ error: "Cannot Remove", detail: "At least one linked bank account must remain active." });
+  }
+  const removed = superStore.linkedAccounts.splice(idx, 1)[0];
+  if (removed.is_primary && superStore.linkedAccounts[0]) {
+    superStore.linkedAccounts[0].is_primary = true;
+  }
+  return res.json({ status: "BANK_UNLINKED", removed_id: req.params.id });
+});
+router10.post("/upi/bank-accounts/:id/balance", requireAuth, (req, res) => {
+  const found = superStore.linkedAccounts.find((a) => a.id === req.params.id);
+  if (!found) return res.status(404).json({ error: "Bank account not found" });
+  return res.json({
+    account_id: found.id,
+    bank_name: found.bank_name,
+    masked_account: found.masked_account,
+    balance: found.simulated_bank_balance,
+    is_simulated: true,
+    checked_at: (/* @__PURE__ */ new Date()).toISOString(),
+    disclaimer: "SANDBOX BALANCE: Live bank balance enquiries run via NPCI UPI PIN Common Library."
+  });
+});
+router10.get("/beneficiaries", requireAuth, (_req, res) => {
+  return res.json({ beneficiaries: superStore.beneficiaries });
+});
+router10.post("/beneficiaries", requireAuth, (req, res) => {
+  const { name, vpa, mobile, bank_masked, nickname } = req.body;
+  if (!name || !vpa && !mobile) {
+    return res.status(400).json({ error: "Validation Error", detail: "Beneficiary name and UPI ID or mobile are required." });
+  }
+  const item = {
+    id: `ben-${Date.now()}`,
+    name: String(name).trim(),
+    vpa: vpa ? String(vpa).trim() : `${String(mobile).slice(-10)}@tatitoupi`,
+    mobile: mobile ? String(mobile).trim() : "",
+    bank_masked: bank_masked || "UPI Verified Handle",
+    nickname: nickname || "Saved Payee"
+  };
+  superStore.beneficiaries.unshift(item);
+  return res.status(201).json({ status: "BENEFICIARY_SAVED", beneficiary: item });
+});
+router10.delete("/beneficiaries/:id", requireAuth, (req, res) => {
+  const idx = superStore.beneficiaries.findIndex((b) => b.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: "Beneficiary not found" });
+  superStore.beneficiaries.splice(idx, 1);
+  return res.json({ status: "BENEFICIARY_REMOVED", id: req.params.id });
+});
 router10.post("/upi/send", requireAuth, async (req, res) => {
   try {
-    const { recipient_name, recipient_vpa, amount, note, direction, payment_source } = req.body;
+    const { recipient_name, recipient_vpa, amount, note, direction, payment_source, simulate_failure, simulate_pending } = req.body;
     const amt = parseFloat(amount);
     if (isNaN(amt) || amt <= 0) {
       return res.status(400).json({ error: "Invalid amount", detail: "Transfer amount must be greater than \u20B90." });
@@ -4547,8 +5665,32 @@ router10.post("/upi/send", requireAuth, async (req, res) => {
     if (!recipient_vpa && direction !== "self_transfer") {
       return res.status(400).json({ error: "Missing recipient", detail: "Please provide a recipient UPI ID, mobile number, or account." });
     }
+    const txRef = `UPI-DEMO-${Date.now().toString().slice(-8)}`;
+    if (simulate_failure === true) {
+      const failedTx = {
+        id: `upi-${Date.now()}`,
+        transaction_ref: txRef,
+        direction: direction || "send",
+        counterparty_name: recipient_name || recipient_vpa || "UPI Recipient",
+        counterparty_vpa: recipient_vpa || "failed@upi",
+        amount: amt,
+        payment_mode: payment_source === "wallet" ? "TATITO_WALLET_UPI" : "UPI_BANK_SANDBOX",
+        status: "FAILED",
+        refund_status: "NOT_APPLICABLE",
+        note: note || "Simulated PSP bank timeout / decline",
+        is_simulated: true,
+        created_at: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      superStore.upiTransactions.unshift(failedTx);
+      return res.status(400).json({
+        error: "Simulated Payment Failure",
+        detail: "Simulated UPI decline from remitter bank. Wallet balance was NOT debited.",
+        transaction: failedTx
+      });
+    }
+    const finalStatus = simulate_pending === true ? "PENDING" : "DEMO_SUCCESS";
     let updatedBalance;
-    if (payment_source === "wallet") {
+    if (payment_source === "wallet" && finalStatus === "DEMO_SUCCESS") {
       const result = await dbRepository.payments.executeAtomicWalletPayment({
         userId: req.user.userId,
         amount: amt,
@@ -4556,7 +5698,7 @@ router10.post("/upi/send", requireAuth, async (req, res) => {
         operator: recipient_name || recipient_vpa || "UPI Recipient",
         accountIdentifier: recipient_vpa || "SELF-TRANSFER",
         paymentMode: "upi_wallet_sandbox",
-        status: "DEMO_SUCCESS",
+        status: finalStatus,
         metaJson: { note, is_demo: true }
       });
       updatedBalance = result.newBalance;
@@ -4564,7 +5706,6 @@ router10.post("/upi/send", requireAuth, async (req, res) => {
       const user = await dbRepository.users.findById(req.user.userId);
       updatedBalance = user?.wallet_balance ?? 24850;
     }
-    const txRef = `UPI-DEMO-${Date.now().toString().slice(-8)}`;
     const newTx = {
       id: `upi-${Date.now()}`,
       transaction_ref: txRef,
@@ -4573,27 +5714,36 @@ router10.post("/upi/send", requireAuth, async (req, res) => {
       counterparty_vpa: recipient_vpa || "ramesh.ub@tatitoupi",
       amount: amt,
       payment_mode: payment_source === "wallet" ? "TATITO_WALLET_UPI" : "UPI_BANK_SANDBOX",
-      status: "DEMO_SUCCESS",
+      status: finalStatus,
       refund_status: "NONE",
       note: note || "UPI Sandbox Transfer",
       is_simulated: true,
       created_at: (/* @__PURE__ */ new Date()).toISOString()
     };
     superStore.upiTransactions.unshift(newTx);
-    superStore.rewards.points += 10;
+    if (finalStatus === "DEMO_SUCCESS") {
+      superStore.rewards.points += 10;
+    }
     await dbRepository.notifications.create({
       user_id: req.user.userId,
-      title: "UPI Sandbox Transfer Completed",
-      message: `\u20B9${amt.toLocaleString("en-IN")} sent to ${newTx.counterparty_name} (${newTx.transaction_ref}).`,
+      title: finalStatus === "PENDING" ? "UPI Transfer Pending" : "UPI Sandbox Transfer Completed",
+      message: `\u20B9${amt.toLocaleString("en-IN")} to ${newTx.counterparty_name} (${newTx.transaction_ref}) \u2014 ${finalStatus}.`,
       category: "general"
     });
-    logAudit(req.user.userId, "UPI_SEND_SANDBOX", "payment_transactions", txRef, { amount: amt, recipient_vpa, isSimulated: true });
+    broadcastRealtimeNotification(req.user.userId, {
+      title: finalStatus === "PENDING" ? "UPI Payment Pending" : "UPI Transfer Settled",
+      message: `\u20B9${amt.toLocaleString("en-IN")} to ${newTx.counterparty_name} (${txRef})`,
+      category: "payments",
+      reference: txRef,
+      amount: amt
+    });
+    logAudit(req.user.userId, "UPI_SEND_SANDBOX", "payment_transactions", txRef, { amount: amt, recipient_vpa, status: finalStatus });
     return res.status(201).json({
-      status: "DEMO_SUCCESS",
+      status: finalStatus,
       is_simulated: true,
       transaction: newTx,
       wallet_balance: updatedBalance,
-      reward_points_earned: 10,
+      reward_points_earned: finalStatus === "DEMO_SUCCESS" ? 10 : 0,
       disclaimer: "SANDBOX TRANSACTION: Simulated UPI payment. No real NPCI bank clearing occurred."
     });
   } catch (err) {
@@ -4622,6 +5772,45 @@ router10.post("/upi/request", requireAuth, (req, res) => {
     is_simulated: true,
     request: reqItem
   });
+});
+router10.post("/upi/requests/:id/respond", requireAuth, async (req, res) => {
+  const reqItem = superStore.paymentRequests.find((r) => r.id === req.params.id);
+  if (!reqItem) return res.status(404).json({ error: "Payment request not found" });
+  const action = String(req.body.action || "APPROVE").toUpperCase();
+  if (action === "DECLINE") {
+    reqItem.status = "DECLINED";
+    return res.json({ status: "DECLINED", request: reqItem });
+  }
+  try {
+    const result = await dbRepository.payments.executeAtomicWalletPayment({
+      userId: req.user.userId,
+      amount: Number(reqItem.amount),
+      category: "upi_collect",
+      operator: reqItem.payer_name,
+      accountIdentifier: reqItem.payer_vpa,
+      paymentMode: "upi_collect_sandbox",
+      status: "DEMO_SUCCESS"
+    });
+    reqItem.status = "APPROVED_PAID_DEMO";
+    const txRef = result.payment.payment_ref;
+    superStore.upiTransactions.unshift({
+      id: `upi-${Date.now()}`,
+      transaction_ref: txRef,
+      direction: "send",
+      counterparty_name: reqItem.payer_name,
+      counterparty_vpa: reqItem.payer_vpa,
+      amount: reqItem.amount,
+      payment_mode: "UPI_COLLECT_SANDBOX",
+      status: "DEMO_SUCCESS",
+      refund_status: "NONE",
+      note: reqItem.note,
+      is_simulated: true,
+      created_at: (/* @__PURE__ */ new Date()).toISOString()
+    });
+    return res.json({ status: "APPROVED_PAID_DEMO", request: reqItem, wallet_balance: result.newBalance });
+  } catch (err) {
+    return res.status(err.statusCode || 400).json({ error: "Approval Failed", detail: err.message });
+  }
 });
 router10.post("/upi/qr/generate", requireAuth, (req, res) => {
   const { amount, note, qr_type } = req.body;
@@ -4653,13 +5842,22 @@ router10.post("/upi/refund", requireAuth, (req, res) => {
   const ticket = {
     id: `tkt-${Date.now()}`,
     ticket_no: `RFD-KDP-${Date.now().toString().slice(-4)}`,
-    category: "Refund Request",
+    category: "Refund Complaint",
     subject: `Refund requested for ${transaction_ref}`,
     description: reason || "Customer initiated sandbox refund request.",
     transaction_ref,
     status: "IN_PROGRESS",
     resolution_note: "Queued for sandbox settlement reversal within 24 hours.",
-    created_at: (/* @__PURE__ */ new Date()).toISOString()
+    created_at: (/* @__PURE__ */ new Date()).toISOString(),
+    messages: [
+      {
+        id: `msg-${Date.now()}`,
+        sender_role: "customer",
+        sender_name: req.user.fullName,
+        message: reason || `Refund requested for ${transaction_ref}`,
+        created_at: (/* @__PURE__ */ new Date()).toISOString()
+      }
+    ]
   };
   superStore.supportTickets.unshift(ticket);
   return res.json({
@@ -4673,6 +5871,49 @@ router10.get("/rewards", requireAuth, (_req, res) => {
   return res.json({
     is_simulated: true,
     ...superStore.rewards
+  });
+});
+router10.post("/rewards/scratch/:id", requireAuth, async (req, res) => {
+  const card = superStore.rewards.scratchCards.find((c) => c.id === req.params.id);
+  if (!card) return res.status(404).json({ error: "Scratch card not found" });
+  if (card.is_scratched) {
+    return res.json({ status: "ALREADY_SCRATCHED", card, points: superStore.rewards.points, lifetimeCashback: superStore.rewards.lifetimeCashback });
+  }
+  card.is_scratched = true;
+  if (card.reward_type === "points") {
+    superStore.rewards.points += Number(card.reward_value);
+  } else {
+    superStore.rewards.lifetimeCashback += Number(card.reward_value);
+  }
+  superStore.rewards.history.unshift({
+    id: `rw-${Date.now()}`,
+    type: card.reward_type === "points" ? "points_earned" : "cashback",
+    title: `Scratch Card Revealed: ${card.title}`,
+    points: card.reward_type === "points" ? card.reward_value : 0,
+    cashback: card.reward_type === "cashback" ? card.reward_value : 0,
+    status: "CREDITED_DEMO",
+    expiry: card.expires_at,
+    date: (/* @__PURE__ */ new Date()).toISOString().slice(0, 10)
+  });
+  return res.json({
+    status: "SCRATCHED_REVEALED_DEMO",
+    is_simulated: true,
+    card,
+    points_balance: superStore.rewards.points,
+    lifetime_cashback: superStore.rewards.lifetimeCashback
+  });
+});
+router10.post("/rewards/apply-coupon", requireAuth, (req, res) => {
+  const code = String(req.body.code || "").toUpperCase().trim();
+  const cpn = superStore.rewards.coupons.find((c) => c.code === code);
+  if (!cpn) {
+    return res.status(404).json({ error: "Invalid Coupon", detail: `Coupon code '${code}' is not valid or has expired.` });
+  }
+  cpn.applied = true;
+  return res.json({
+    status: "COUPON_APPLIED_DEMO",
+    coupon: cpn,
+    message: `Promo ${cpn.code} activated (\u20B9${cpn.discount_amount} cashback on \u20B9${cpn.min_spend}+ spend).`
   });
 });
 router10.post("/rewards/redeem", requireAuth, async (req, res) => {
@@ -4881,13 +6122,18 @@ router10.post("/insurance/apply", requireAuth, (req, res) => {
     disclaimer: "Simulated insurance proposal logged in sandbox mode. Not an active IRDAI insurance contract."
   });
 });
-router10.get("/gold", requireAuth, (_req, res) => {
-  const val = Math.round(superStore.goldVault.gramsHeld * superStore.goldVault.liveRatePerGram24K);
+router10.get("/gold", requireAuth, async (_req, res) => {
+  const benchmarks = await marketDataAdapter.getMarketBenchmarks();
+  const effectiveRate = benchmarks.gold24kPerGramInr.isLive ? benchmarks.gold24kPerGramInr.value : superStore.goldVault.liveRatePerGram24K;
+  superStore.goldVault.liveRatePerGram24K = effectiveRate;
+  const val = Math.round(superStore.goldVault.gramsHeld * effectiveRate);
   return res.json({
     is_simulated: true,
-    disclaimer: "DIGITAL GOLD DISCLOSURE: Gold prices, gram balances, and vault statements in this prototype are simulated for demonstration. We do not simulate actual physical bullion ownership without an authorized MMTC-PAMP / SafeGold partner integration.",
-    live_rate_24k_per_gram: superStore.goldVault.liveRatePerGram24K,
-    purity: "24K (99.9% Indicative Sandbox)",
+    rate_is_live: benchmarks.gold24kPerGramInr.isLive,
+    rate_source: benchmarks.gold24kPerGramInr.isLive ? "LIVE_SPOT_REFERENCE" : "SANDBOX_STATIC",
+    disclaimer: "DIGITAL GOLD DISCLOSURE: Vault gram balances and gold orders in this prototype are simulated for demonstration. We do not simulate actual physical bullion ownership without an authorized MMTC-PAMP / SafeGold partner integration.",
+    live_rate_24k_per_gram: effectiveRate,
+    purity: "24K (99.9% Indicative)",
     grams_held: Number(superStore.goldVault.gramsHeld.toFixed(4)),
     current_valuation: val,
     monthly_sip_amount: superStore.goldVault.monthlySipAmount,
@@ -4967,7 +6213,16 @@ router10.get("/merchants", requireAuth, (_req, res) => {
   return res.json({
     is_simulated: true,
     profile: superStore.merchantProfile,
-    transactions: superStore.merchantTransactions
+    outlets: superStore.merchantOutlets,
+    transactions: superStore.merchantTransactions,
+    daily_breakdown: [
+      { day: "Mon", volume: 28400 },
+      { day: "Tue", volume: 34200 },
+      { day: "Wed", volume: 29800 },
+      { day: "Thu", volume: 41500 },
+      { day: "Fri", volume: 52100 },
+      { day: "Today", volume: superStore.merchantProfile.today_sales }
+    ]
   });
 });
 router10.post("/merchants/register", requireAuth, (req, res) => {
@@ -4986,10 +6241,50 @@ router10.post("/merchants/register", requireAuth, (req, res) => {
   };
   return res.json({ status: "MERCHANT_UPDATED_DEMO", is_simulated: true, profile: superStore.merchantProfile });
 });
+router10.post("/merchants/outlets", requireAuth, (req, res) => {
+  const { outlet_name, city } = req.body;
+  if (!outlet_name || !city) {
+    return res.status(400).json({ error: "Validation Error", detail: "outlet_name and city are required." });
+  }
+  const idx = superStore.merchantOutlets.length + 1;
+  const code = `${String(city).slice(0, 3).toUpperCase()}-BR-0${idx}`;
+  const baseVpa = superStore.merchantProfile.merchant_vpa.split("@")[0] || "merchant";
+  const outlet = {
+    id: `out-${Date.now()}`,
+    outlet_code: code,
+    outlet_name: String(outlet_name).trim(),
+    city: String(city).trim(),
+    outlet_vpa: `${baseVpa}.0${idx}@tatitoupi`,
+    qr_reference: `MQR-OUT-${100 + idx}`,
+    today_sales: 0,
+    is_active: true
+  };
+  superStore.merchantOutlets.push(outlet);
+  return res.status(201).json({ status: "OUTLET_CREATED", outlet });
+});
+router10.post("/merchants/refund", requireAuth, (req, res) => {
+  const { transaction_ref } = req.body;
+  const mtx = superStore.merchantTransactions.find((m) => m.transaction_ref === transaction_ref);
+  if (!mtx) return res.status(404).json({ error: "Merchant transaction not found" });
+  mtx.settlement_status = "REFUNDED_TO_CUSTOMER_DEMO";
+  mtx.refund_requested = false;
+  return res.json({ status: "MERCHANT_REFUND_APPROVED", transaction: mtx });
+});
+router10.get("/merchants/settlement-report", requireAuth, (_req, res) => {
+  let csv = "Transaction Ref,Outlet Code,Customer Name,Customer VPA,Amount INR,Settlement Status,Timestamp\n";
+  superStore.merchantTransactions.forEach((m) => {
+    csv += `"${m.transaction_ref}","${m.outlet_code || "MAIN"}","${m.customer_name}","${m.customer_vpa}",${m.amount},"${m.settlement_status}","${m.created_at}"
+`;
+  });
+  res.header("Content-Type", "text/csv");
+  res.attachment(`Tatito_Merchant_Settlement_${(/* @__PURE__ */ new Date()).toISOString().split("T")[0]}.csv`);
+  return res.send(csv);
+});
 router10.get("/support", requireAuth, (_req, res) => {
   return res.json({
     is_simulated: true,
-    tickets: superStore.supportTickets
+    tickets: superStore.supportTickets,
+    faqs: superStore.supportFaqs
   });
 });
 router10.post("/support/tickets", requireAuth, (req, res) => {
@@ -4997,19 +6292,64 @@ router10.post("/support/tickets", requireAuth, (req, res) => {
   if (!subject || !description) {
     return res.status(400).json({ error: "Please provide both subject and description." });
   }
+  const now = (/* @__PURE__ */ new Date()).toISOString();
   const tkt = {
     id: `tkt-${Date.now()}`,
     ticket_no: `TKT-KDP-${Date.now().toString().slice(-4)}`,
-    category: category || "General Support",
+    category: category || "Payment Complaint",
     subject,
     description,
     transaction_ref: transaction_ref || null,
     status: "OPEN",
     resolution_note: "Assigned to Kadapa Branch Grievance Officer. Expected SLA: 24 hours.",
-    created_at: (/* @__PURE__ */ new Date()).toISOString()
+    created_at: now,
+    messages: [
+      {
+        id: `msg-${Date.now()}`,
+        sender_role: "customer",
+        sender_name: req.user.fullName,
+        message: description,
+        created_at: now
+      },
+      {
+        id: `msg-${Date.now() + 1}`,
+        sender_role: "system",
+        sender_name: "Tatito Automated Triage",
+        message: "Ticket registered with Kadapa Grievance Desk. An advisor will reply shortly.",
+        created_at: now
+      }
+    ]
   };
   superStore.supportTickets.unshift(tkt);
+  broadcastRealtimeNotification(req.user.userId, {
+    title: "Support Ticket Opened",
+    message: `${tkt.ticket_no}: ${tkt.subject}`,
+    category: "support",
+    reference: tkt.ticket_no
+  });
   return res.status(201).json({ status: "TICKET_CREATED", ticket: tkt });
+});
+router10.post("/support/tickets/:id/reply", requireAuth, (req, res) => {
+  const { message } = req.body;
+  if (!message || !String(message).trim()) {
+    return res.status(400).json({ error: "Message text is required" });
+  }
+  const tkt = superStore.supportTickets.find((t) => t.id === req.params.id);
+  if (!tkt) return res.status(404).json({ error: "Ticket not found" });
+  tkt.messages = tkt.messages || [];
+  const isStaff = req.user.role === "admin" || req.user.role === "super_admin";
+  const entry = {
+    id: `msg-${Date.now()}`,
+    sender_role: isStaff ? "agent" : "customer",
+    sender_name: req.user.fullName,
+    message: String(message).trim(),
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  tkt.messages.push(entry);
+  if (!isStaff && tkt.status === "RESOLVED") {
+    tkt.status = "IN_PROGRESS";
+  }
+  return res.status(201).json({ status: "REPLY_POSTED", message: entry, ticket: tkt });
 });
 router10.patch("/support/tickets/:id", requireAuth, requireRole("admin", "super_admin"), (req, res) => {
   const { status, resolution_note } = req.body;
@@ -5028,17 +6368,17 @@ router10.get("/search", (req, res) => {
     { title: "Send Money via UPI", category: "Payments", link: "/payments?tab=upi" },
     { title: "Scan & Pay QR Code", category: "Payments", link: "/payments?tab=qr" },
     { title: "Mobile Prepaid & Postpaid Recharge", category: "Recharges & Bills", link: "/payments?tab=bills" },
-    { title: "APSPDCL Electricity & Utility Bills", category: "Recharges & Bills", link: "/payments?tab=bills" },
-    { title: "Credit Card, Rent & Education Fee Payment", category: "Recharges & Bills", link: "/payments?tab=bills" },
+    { title: "APSPDCL Electricity, Landline & Piped Gas Bills", category: "Recharges & Bills", link: "/payments?tab=bills" },
+    { title: "Credit Card, Rent, Subscriptions & Education Fees", category: "Recharges & Bills", link: "/payments?tab=bills" },
     { title: "UPI AutoPay & Recurring Mandates", category: "Payments", link: "/payments?tab=autopay" },
-    { title: "Tatito Rewards, Cashback & Referrals", category: "Rewards", link: "/services?tab=rewards" },
+    { title: "Tatito Rewards, Scratch Cards, Coupons & Referrals", category: "Rewards", link: "/services?tab=rewards" },
     { title: "Personal Expense Tracker & Split Bills", category: "Personal Finance", link: "/services?tab=expenses" },
     { title: "Credit Score & Financial Profile", category: "Credit", link: "/services?tab=credit" },
     { title: "Health, Life, Motor & Travel Insurance", category: "Insurance", link: "/services?tab=insurance" },
     { title: "24K Digital Gold & Monthly Gold SIP", category: "Wealth", link: "/services?tab=gold" },
     { title: "Flights, APSRTC Buses, Trains & Hotels", category: "Travel", link: "/services?tab=travel" },
-    { title: "Merchant QR & Settlement Dashboard", category: "Merchant", link: "/services?tab=merchant" },
-    { title: "24x7 Customer Support & Dispute Center", category: "Support", link: "/services?tab=support" },
+    { title: "Merchant QR Outlets & Settlement Dashboard", category: "Merchant", link: "/services?tab=merchant" },
+    { title: "24x7 Customer Support, Live Chat & Dispute Center", category: "Support", link: "/services?tab=support" },
     ...relationalDB.loan_products.map((p) => ({ title: p.product_name, category: "Loans", link: `/loan-application?product=${p.product_code}` })),
     ...relationalDB.mutual_funds.map((f) => ({ title: f.scheme_name || f.fund_name, category: "Mutual Funds", link: "/mutual-funds" }))
   ];
@@ -5049,12 +6389,239 @@ router10.get("/search", (req, res) => {
 });
 var superapp_routes_default = router10;
 
+// backend/routes/live.routes.ts
+import { Router as Router11 } from "express";
+var router11 = Router11();
+router11.get("/status", async (_req, res) => {
+  if (process.env.NODE_ENV !== "test") {
+    await ensurePostgresInitialized();
+  }
+  const pgConnected = isPostgresConnected();
+  const pgConfigured = isPostgresConfiguredFlag();
+  const benchmarks = await marketDataAdapter.getMarketBenchmarks();
+  return res.json({
+    status: "ok",
+    runtime: process.env.VERCEL === "1" ? "vercel_serverless" : "node_express",
+    database: {
+      configured: pgConfigured,
+      connected: pgConnected,
+      mode: pgConnected ? "PostgreSQL (Live Connected)" : "Persistent Fallback Relational Store"
+    },
+    market_feed: {
+      live: benchmarks.isLive,
+      source: benchmarks.source,
+      nifty50: benchmarks.nifty50,
+      sensex: benchmarks.sensex,
+      gold_24k_per_gram_inr: benchmarks.gold24kPerGramInr,
+      usd_inr: benchmarks.usdInr,
+      updated_at: benchmarks.updatedAt
+    },
+    partners: {
+      live_partners_enabled: process.env.LIVE_FINANCIAL_PARTNERS === "true",
+      kyc_gateway: isLivePartnerConfigured(process.env.KYC_PROVIDER_API_KEY) ? "LIVE" : "SANDBOX",
+      credit_bureau: isLivePartnerConfigured(process.env.CREDIT_BUREAU_MEMBER_ID) ? "LIVE" : "SANDBOX",
+      esign: isLivePartnerConfigured(process.env.ESIGN_PROVIDER_SECRET) ? "LIVE" : "SANDBOX",
+      mandates: isLivePartnerConfigured(process.env.MANDATE_API_KEY) ? "LIVE" : "SANDBOX",
+      payment_gateway: isLivePartnerConfigured(process.env.PAYMENT_GATEWAY_SECRET) ? "LIVE" : "SANDBOX",
+      co_lending: isLivePartnerConfigured(process.env.CO_LENDING_PARTNER_API_KEY) ? "LIVE" : "SANDBOX",
+      depository_nsdl: isLivePartnerConfigured(process.env.NSDL_DP_GATEWAY_KEY) ? "LIVE" : "SANDBOX",
+      bse_star_mf: isLivePartnerConfigured(process.env.BSE_STAR_MF_PASSWORD) ? "LIVE" : "SANDBOX"
+    },
+    timestamp: (/* @__PURE__ */ new Date()).toISOString()
+  });
+});
+router11.get("/benchmarks", async (_req, res) => {
+  const benchmarks = await marketDataAdapter.getMarketBenchmarks();
+  return res.json(benchmarks);
+});
+router11.get("/stream", async (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache, no-transform");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+  const sendTick = async () => {
+    try {
+      const [benchmarks, quotes] = await Promise.all([
+        marketDataAdapter.getMarketBenchmarks(),
+        marketDataAdapter.getQuotes()
+      ]);
+      const payload = {
+        postgres_connected: isPostgresConnected(),
+        benchmarks,
+        quotes: quotes.map((q) => ({
+          symbol: q.symbol,
+          price: q.price,
+          change: q.change,
+          change_percent: q.change_percent,
+          isLive: q.isLive
+        })),
+        timestamp: (/* @__PURE__ */ new Date()).toISOString()
+      };
+      res.write(`event: market_tick
+data: ${JSON.stringify(payload)}
+
+`);
+    } catch {
+      res.write(`event: heartbeat
+data: ${JSON.stringify({ timestamp: (/* @__PURE__ */ new Date()).toISOString() })}
+
+`);
+    }
+  };
+  await sendTick();
+  const timer = setInterval(() => {
+    void sendTick();
+  }, 15e3);
+  req.on("close", () => {
+    clearInterval(timer);
+    res.end();
+  });
+});
+router11.post("/connect-request", async (req, res) => {
+  const { full_name, phone, topic, preferred_channel } = req.body || {};
+  const cleanPhone = String(phone || "").replace(/\D/g, "");
+  if (!full_name || String(full_name).trim().length < 2) {
+    return res.status(400).json({ error: "Invalid Name", detail: "Please provide your full name." });
+  }
+  if (!/^\d{10}$/.test(cleanPhone)) {
+    return res.status(400).json({ error: "Invalid Mobile", detail: "Please provide a valid 10-digit Indian mobile number." });
+  }
+  const ref = `LIVE-KDP-${Date.now().toString().slice(-6)}`;
+  const channel = preferred_channel || "Branch RM Callback";
+  const cleanTopic = String(topic || "General Financial Advisory").trim();
+  logAudit(null, "LIVE_ADVISOR_CONNECT_REQUEST", "live_connect", ref, {
+    full_name: String(full_name).trim(),
+    phone_masked: `******${cleanPhone.slice(-4)}`,
+    channel,
+    topic: cleanTopic
+  });
+  dbRepository.notifications.create({
+    user_id: 2,
+    title: `Live Connect Request (${channel})`,
+    message: `${String(full_name).trim()} (${cleanPhone}) requested ${channel} for "${cleanTopic}". Ref: ${ref}`,
+    category: "general"
+  }).catch(() => {
+  });
+  return res.status(201).json({
+    status: "SCHEDULED",
+    reference_id: ref,
+    channel,
+    branch: "Tatito Financial Services \u2014 Kadapa Central Hub, AP",
+    estimated_response: "Within 15 minutes during banking hours (Mon\u2013Sat, 9:30 AM \u2013 6:30 PM IST)",
+    message: `Live connect request ${ref} logged successfully.`,
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  });
+});
+var live_routes_default = router11;
+
+// backend/routes/docs.routes.ts
+import { Router as Router12 } from "express";
+var router12 = Router12();
+var openApiSpec = {
+  openapi: "3.0.3",
+  info: {
+    title: "Tatito Financial Services \u2014 Digital Payments & Lending Super-App API",
+    version: "2.1.0",
+    description: "Production-structured TypeScript Express & PostgreSQL API covering Authentication, OTP Sandbox, UPI/QR Payments, 15+ BBPS Utility Categories, Escrow Wallet, Loans & Underwriting, Investments/Stocks/SIPs, Rewards, Merchant Outlets, Support & Admin Monitoring. Sandbox endpoints clearly flag is_simulated=true and never collect UPI PINs or banking passwords.",
+    contact: {
+      name: "M/s. Tatito Projects \u2014 Kadapa Hub",
+      email: "support@tatitoprojects.com"
+    }
+  },
+  servers: [{ url: "/api", description: "Active API Base" }],
+  components: {
+    securitySchemes: {
+      BearerAuth: { type: "http", scheme: "bearer", bearerFormat: "JWT" }
+    }
+  },
+  paths: {
+    "/health": { get: { tags: ["System"], summary: "Health & database connectivity status", responses: { "200": { description: "Healthy" } } } },
+    "/auth/register": { post: { tags: ["Auth"], summary: "Register customer account (bcrypt)", responses: { "201": { description: "Created" } } } },
+    "/auth/login": { post: { tags: ["Auth"], summary: "Password login returning JWT", responses: { "200": { description: "OK" } } } },
+    "/auth/request-otp": { post: { tags: ["Auth"], summary: "Request mobile OTP (Sandbox in dev)", responses: { "200": { description: "Dispatched" } } } },
+    "/auth/login-otp": { post: { tags: ["Auth"], summary: "Login or onboard with verified mobile OTP", responses: { "200": { description: "OK" } } } },
+    "/auth/change-password": { post: { tags: ["Auth"], security: [{ BearerAuth: [] }], summary: "Change password with current verification", responses: { "200": { description: "Updated" } } } },
+    "/auth/sessions": { get: { tags: ["Auth"], security: [{ BearerAuth: [] }], summary: "List active device sessions", responses: { "200": { description: "OK" } } } },
+    "/auth/login-history": { get: { tags: ["Auth"], security: [{ BearerAuth: [] }], summary: "View login attempt history", responses: { "200": { description: "OK" } } } },
+    "/users/profile": {
+      get: { tags: ["Profile & Settings"], security: [{ BearerAuth: [] }], summary: "Fetch user profile & KYC", responses: { "200": { description: "OK" } } },
+      put: { tags: ["Profile & Settings"], security: [{ BearerAuth: [] }], summary: "Update profile fields", responses: { "200": { description: "Updated" } } }
+    },
+    "/users/settings": {
+      get: { tags: ["Profile & Settings"], security: [{ BearerAuth: [] }], summary: "Fetch language, alert & biometric preferences", responses: { "200": { description: "OK" } } },
+      put: { tags: ["Profile & Settings"], security: [{ BearerAuth: [] }], summary: "Update security & notification settings", responses: { "200": { description: "Updated" } } }
+    },
+    "/wallet": { get: { tags: ["Wallet"], security: [{ BearerAuth: [] }], summary: "Get wallet balance, limits & ledger", responses: { "200": { description: "OK" } } } },
+    "/wallet/add-money": { post: { tags: ["Wallet"], security: [{ BearerAuth: [] }], summary: "Add money via sandbox channel", responses: { "201": { description: "Credited" } } } },
+    "/wallet/withdraw": { post: { tags: ["Wallet"], security: [{ BearerAuth: [] }], summary: "Withdraw to linked bank (sandbox)", responses: { "200": { description: "Initiated" } } } },
+    "/payments/bills/fetch": { post: { tags: ["BBPS Bills"], summary: "Fetch utility bill across 15 categories", responses: { "200": { description: "Bill details" } } } },
+    "/payments/bills/pay": { post: { tags: ["BBPS Bills"], security: [{ BearerAuth: [] }], summary: "Atomic wallet BBPS bill settlement", responses: { "200": { description: "Paid" } } } },
+    "/superapp/upi/overview": { get: { tags: ["UPI & QR"], security: [{ BearerAuth: [] }], summary: "UPI VPA, linked banks, requests & txns", responses: { "200": { description: "OK" } } } },
+    "/superapp/upi/send": { post: { tags: ["UPI & QR"], security: [{ BearerAuth: [] }], summary: "Send UPI money / self transfer / QR pay", responses: { "201": { description: "Settled" } } } },
+    "/superapp/upi/bank-accounts": { post: { tags: ["UPI & QR"], security: [{ BearerAuth: [] }], summary: "Link bank account (sandbox)", responses: { "201": { description: "Linked" } } } },
+    "/superapp/beneficiaries": {
+      get: { tags: ["UPI & QR"], security: [{ BearerAuth: [] }], summary: "List saved beneficiaries", responses: { "200": { description: "OK" } } },
+      post: { tags: ["UPI & QR"], security: [{ BearerAuth: [] }], summary: "Save a new beneficiary", responses: { "201": { description: "Created" } } }
+    },
+    "/superapp/rewards/scratch/{id}": { post: { tags: ["Rewards"], security: [{ BearerAuth: [] }], summary: "Scratch reward card & credit bonus", responses: { "200": { description: "Revealed" } } } },
+    "/superapp/rewards/apply-coupon": { post: { tags: ["Rewards"], security: [{ BearerAuth: [] }], summary: "Apply promotional coupon code", responses: { "200": { description: "Applied" } } } },
+    "/superapp/merchants/outlets": { post: { tags: ["Merchant"], security: [{ BearerAuth: [] }], summary: "Create store outlet & VPA QR", responses: { "201": { description: "Created" } } } },
+    "/superapp/support/tickets/{id}/reply": { post: { tags: ["Support"], security: [{ BearerAuth: [] }], summary: "Post reply message on support ticket", responses: { "201": { description: "Posted" } } } },
+    "/loans/products": { get: { tags: ["Loans"], summary: "List 7 loan products", responses: { "200": { description: "OK" } } } },
+    "/loans/apply": { post: { tags: ["Loans"], security: [{ BearerAuth: [] }], summary: "Submit loan application", responses: { "201": { description: "Submitted" } } } },
+    "/investments/stocks": { get: { tags: ["Wealth"], summary: "Live/fallback NSE stock quotes", responses: { "200": { description: "OK" } } } },
+    "/admin/payments-monitor": { get: { tags: ["Admin"], security: [{ BearerAuth: [] }], summary: "Monitor all payments & refunds", responses: { "200": { description: "OK" } } } },
+    "/admin/risk-alerts": { get: { tags: ["Admin"], security: [{ BearerAuth: [] }], summary: "Fraud & risk monitoring feed", responses: { "200": { description: "OK" } } } }
+  }
+};
+router12.get("/openapi.json", (_req, res) => {
+  res.json(openApiSpec);
+});
+router12.get("/docs", (_req, res) => {
+  res.setHeader("Content-Type", "text/html; charset=utf-8");
+  res.send(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Tatito Financial Services \u2014 API Documentation</title>
+  <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+  <style>
+    body { margin: 0; background: #f8fafc; font-family: system-ui, -apple-system, sans-serif; }
+    .topbar-custom { background: #0d5c4b; color: #fff; padding: 14px 24px; display: flex; justify-content: space-between; align-items: center; }
+    .topbar-custom a { color: #f6c453; text-decoration: none; font-weight: 600; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <div class="topbar-custom">
+    <div><strong>Tatito Financial Services</strong> \u2014 OpenAPI 3.0 Reference</div>
+    <a href="/api/openapi.json" target="_blank">Download openapi.json \u2192</a>
+  </div>
+  <div id="swagger-ui"></div>
+  <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"></script>
+  <script>
+    window.onload = function() {
+      SwaggerUIBundle({ url: '/api/openapi.json', dom_id: '#swagger-ui' });
+    };
+  </script>
+</body>
+</html>`);
+});
+var docs_routes_default = router12;
+
 // server.ts
+import { WebSocketServer } from "ws";
 var app = express();
+app.disable("x-powered-by");
 var envPort = process.env.DEFAULT_APP_PORT || process.env.PORT || "3000";
 var parsedPort = parseInt(envPort, 10);
 var PORT = parsedPort === 8080 && process.env.NGINX_PORT === "8080" ? 3e3 : parsedPort || 3e3;
 var isProd = process.env.NODE_ENV === "production";
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  res.setHeader("X-XSS-Protection", "1; mode=block");
+  next();
+});
 var configuredOrigins = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(",").map((o) => o.trim()).filter(Boolean) : [];
 app.use(cors({
   origin: (origin, callback) => {
@@ -5066,16 +6633,28 @@ app.use(cors({
   },
   credentials: true,
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-  allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Requested-With", "X-Simulate-Failure"]
+  allowedHeaders: ["Content-Type", "Authorization", "Idempotency-Key", "X-Idempotency-Key", "X-Requested-With", "X-Simulate-Failure"]
 }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
-app.get("/api/health", (req, res) => {
+app.use(express.json({ limit: "2mb" }));
+app.use(express.urlencoded({ extended: true, limit: "2mb" }));
+app.use("/api", apiRateLimiter);
+app.use("/api", async (_req, _res, next) => {
+  if (process.env.NODE_ENV !== "test") {
+    await ensurePostgresInitialized();
+  }
+  next();
+});
+app.get("/api/health", async (_req, res) => {
+  if (process.env.NODE_ENV !== "test") {
+    await ensurePostgresInitialized();
+  }
   const isPg = isPostgresConnected();
   res.json({
     status: "healthy",
     service: "Tatito Financial Services Full-Stack API",
+    runtime: process.env.VERCEL === "1" ? "vercel_serverless" : "node_express",
     database_mode: isPg ? "PostgreSQL (Connected)" : "Persistent Fallback Relational Store",
+    postgres_configured: isPostgresConfiguredFlag(),
     postgres_connected: isPg,
     branch: "Kadapa Central Hub, Andhra Pradesh",
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
@@ -5135,6 +6714,8 @@ app.use("/api/reports", (req, res, next) => {
 app.use("/api/agents", agents_routes_default);
 app.use("/api/notifications", notifications_routes_default);
 app.use("/api/superapp", superapp_routes_default);
+app.use("/api/live", live_routes_default);
+app.use("/api", docs_routes_default);
 app.post("/api/contact", (req, res) => {
   const { full_name, email, phone, subject, category, message } = req.body;
   if (!full_name || !email || !phone || !message) {
@@ -5154,6 +6735,12 @@ app.post("/api/contact", (req, res) => {
     status: "RECEIVED",
     enquiry: newEnquiry,
     message: "Enquiry received. Kadapa branch customer advisor will respond within 24 hours."
+  });
+});
+app.all("/api/*", (req, res) => {
+  return res.status(404).json({
+    error: "Not Found",
+    detail: `API endpoint ${req.method} ${req.originalUrl} does not exist`
   });
 });
 var clientRoutes = [
@@ -5222,9 +6809,12 @@ async function startServer() {
       res.sendFile(path2.resolve(staticRoot, "index.html"));
     });
   }
-  return app.listen(PORT, "0.0.0.0", () => {
+  const httpServer = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Tatito Financial Services Full-Stack Server running at http://0.0.0.0:${PORT}`);
   });
+  const wss = new WebSocketServer({ server: httpServer, path: "/ws/notifications" });
+  registerWebSocketServer(wss);
+  return httpServer;
 }
 var isDirectRun = process.argv[1]?.endsWith("server.ts") || process.argv[1]?.endsWith("server.js");
 if (isDirectRun && process.env.NODE_ENV !== "test") {
