@@ -406,6 +406,17 @@ export interface MarketQuote {
   isSimulated: boolean;
   isLive: boolean;
   environment: 'SANDBOX' | 'LIVE';
+  lastUpdated?: string;
+}
+
+export interface MarketBenchmarks {
+  nifty50: { value: number; change: number; changePct: number; isLive: boolean };
+  sensex: { value: number; change: number; changePct: number; isLive: boolean };
+  gold24kPerGramInr: { value: number; isLive: boolean };
+  usdInr: { value: number; isLive: boolean };
+  isLive: boolean;
+  source: string;
+  updatedAt: string;
 }
 
 function buildTimeframes(basePrice: number, isPositive: boolean): Record<'1D' | '1W' | '1M' | '3M' | '1Y' | '5Y', { label: string; price: number }[]> {
@@ -515,12 +526,167 @@ export class MarketDataAdapter {
     }
   ];
 
+  private static liveCache: { quotes: MarketQuote[]; fetchedAt: number } | null = null;
+  private static benchmarkCache: { data: MarketBenchmarks; fetchedAt: number } | null = null;
+
+  private static YAHOO_SYMBOL_MAP: Record<string, string> = {
+    RELIANCE: 'RELIANCE.NS',
+    TCS: 'TCS.NS',
+    HDFCBANK: 'HDFCBANK.NS',
+    INFY: 'INFY.NS',
+    ICICIBANK: 'ICICIBANK.NS',
+    ITC: 'ITC.NS',
+    SBIN: 'SBIN.NS',
+    GOLDBEES: 'GOLDBEES.NS',
+    NIFTY_50: '^NSEI',
+  };
+
+  private static async fetchYahooChart(yahooSymbol: string, range = '5d', interval = '1d'): Promise<any | null> {
+    try {
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${interval}&range=${range}`;
+      const res = await fetch(url, {
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; TatitoFinance/2.0)' },
+        signal: AbortSignal.timeout(2500),
+      });
+      if (!res.ok) return null;
+      const json: any = await res.json();
+      return json?.chart?.result?.[0] || null;
+    } catch {
+      return null;
+    }
+  }
+
   async getQuotes(): Promise<MarketQuote[]> {
-    return MarketDataAdapter.MOCK_QUOTES;
+    // Keep unit tests deterministic and strictly sandbox-labeled
+    if (process.env.NODE_ENV === 'test') {
+      return MarketDataAdapter.MOCK_QUOTES;
+    }
+    return this.getLiveQuotes();
+  }
+
+  async getLiveQuotes(): Promise<MarketQuote[]> {
+    const now = Date.now();
+    if (MarketDataAdapter.liveCache && now - MarketDataAdapter.liveCache.fetchedAt < 25000) {
+      return MarketDataAdapter.liveCache.quotes;
+    }
+
+    if (process.env.NODE_ENV === 'test' || process.env.LIVE_MARKET_FEED === 'false') {
+      return MarketDataAdapter.MOCK_QUOTES;
+    }
+
+    const updated = await Promise.all(
+      MarketDataAdapter.MOCK_QUOTES.map(async (base) => {
+        const yahooSym = MarketDataAdapter.YAHOO_SYMBOL_MAP[base.symbol];
+        if (!yahooSym) return base;
+
+        const result = await MarketDataAdapter.fetchYahooChart(yahooSym, '5d', '1d');
+        const meta = result?.meta;
+        const price = Number(meta?.regularMarketPrice);
+        if (!meta || !Number.isFinite(price) || price <= 0) {
+          return base;
+        }
+
+        const prevClose = Number(meta.chartPreviousClose || meta.previousClose || price);
+        const change = Number((price - prevClose).toFixed(2));
+        const changePct = prevClose > 0 ? Number(((change / prevClose) * 100).toFixed(2)) : 0;
+        const closesRaw: number[] = (result?.indicators?.quote?.[0]?.close || []).filter((n: any) => Number.isFinite(n));
+        const sparkline = closesRaw.length >= 2
+          ? [...closesRaw.slice(-5).map((n: number) => Number(n.toFixed(2))), Number(price.toFixed(2))]
+          : [...base.sparkline.slice(0, 5), Number(price.toFixed(2))];
+
+        const high = Number(meta.regularMarketDayHigh || Math.max(...sparkline, price));
+        const low = Number(meta.regularMarketDayLow || Math.min(...sparkline, price));
+        const high52w = Number(meta.fiftyTwoWeekHigh || base.high_52w);
+        const low52w = Number(meta.fiftyTwoWeekLow || base.low_52w);
+        const isPos = change >= 0;
+
+        return {
+          ...base,
+          price: Number(price.toFixed(2)),
+          change,
+          changePct,
+          change_percent: changePct,
+          high: Number(high.toFixed(2)),
+          low: Number(low.toFixed(2)),
+          high_52w: Number(high52w.toFixed(2)),
+          low_52w: Number(low52w.toFixed(2)),
+          sparkline,
+          timeframes: buildTimeframes(Number(price.toFixed(2)), isPos),
+          isSimulated: false,
+          isLive: true,
+          environment: 'LIVE' as const,
+          lastUpdated: new Date().toISOString(),
+        };
+      })
+    );
+
+    MarketDataAdapter.liveCache = { quotes: updated, fetchedAt: now };
+    return updated;
+  }
+
+  async getMarketBenchmarks(): Promise<MarketBenchmarks> {
+    const now = Date.now();
+    if (MarketDataAdapter.benchmarkCache && now - MarketDataAdapter.benchmarkCache.fetchedAt < 25000) {
+      return MarketDataAdapter.benchmarkCache.data;
+    }
+
+    const fallback: MarketBenchmarks = {
+      nifty50: { value: 24852.15, change: 142.3, changePct: 0.58, isLive: false },
+      sensex: { value: 81410.8, change: 420.1, changePct: 0.52, isLive: false },
+      gold24kPerGramInr: { value: 7680, isLive: false },
+      usdInr: { value: 84.4, isLive: false },
+      isLive: false,
+      source: 'Sandbox Benchmark Catalog',
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (process.env.NODE_ENV === 'test' || process.env.LIVE_MARKET_FEED === 'false') {
+      return fallback;
+    }
+
+    const [niftyRes, sensexRes, goldRes, fxRes] = await Promise.all([
+      MarketDataAdapter.fetchYahooChart('^NSEI', '5d', '1d'),
+      MarketDataAdapter.fetchYahooChart('^BSESN', '5d', '1d'),
+      MarketDataAdapter.fetchYahooChart('GC=F', '5d', '1d'),
+      MarketDataAdapter.fetchYahooChart('INR=X', '5d', '1d'),
+    ]);
+
+    const parseIdx = (res: any, fb: { value: number; change: number; changePct: number }) => {
+      const p = Number(res?.meta?.regularMarketPrice);
+      const prev = Number(res?.meta?.chartPreviousClose || res?.meta?.previousClose || p);
+      if (!Number.isFinite(p) || p <= 0) return { ...fb, isLive: false };
+      const ch = Number((p - prev).toFixed(2));
+      const pct = prev > 0 ? Number(((ch / prev) * 100).toFixed(2)) : 0;
+      return { value: Number(p.toFixed(2)), change: ch, changePct: pct, isLive: true };
+    };
+
+    const nifty50 = parseIdx(niftyRes, fallback.nifty50);
+    const sensex = parseIdx(sensexRes, fallback.sensex);
+
+    const goldUsdOz = Number(goldRes?.meta?.regularMarketPrice);
+    const usdInrVal = Number(fxRes?.meta?.regularMarketPrice);
+    const hasLiveGold = Number.isFinite(goldUsdOz) && goldUsdOz > 0 && Number.isFinite(usdInrVal) && usdInrVal > 0;
+    // Standard 24K international spot converted to INR/gram + 6% Indian customs/GST parity factor
+    const goldPerGram = hasLiveGold ? Math.round(((goldUsdOz * usdInrVal) / 31.1035) * 1.06) : fallback.gold24kPerGramInr.value;
+
+    const anyLive = nifty50.isLive || sensex.isLive || hasLiveGold;
+    const data: MarketBenchmarks = {
+      nifty50,
+      sensex,
+      gold24kPerGramInr: { value: goldPerGram, isLive: hasLiveGold },
+      usdInr: { value: Number.isFinite(usdInrVal) && usdInrVal > 0 ? Number(usdInrVal.toFixed(2)) : fallback.usdInr.value, isLive: Number.isFinite(usdInrVal) && usdInrVal > 0 },
+      isLive: anyLive,
+      source: anyLive ? 'Yahoo Finance Live Market Feed (NSE/BSE/MCX Spot)' : 'Sandbox Benchmark Catalog',
+      updatedAt: new Date().toISOString(),
+    };
+
+    MarketDataAdapter.benchmarkCache = { data, fetchedAt: now };
+    return data;
   }
 
   async getQuote(symbol: string): Promise<MarketQuote | null> {
-    const q = MarketDataAdapter.MOCK_QUOTES.find(item => item.symbol.toUpperCase() === symbol.toUpperCase());
+    const quotes = await this.getQuotes();
+    const q = quotes.find(item => item.symbol.toUpperCase() === symbol.toUpperCase());
     return q || null;
   }
 }

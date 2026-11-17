@@ -109,8 +109,11 @@ export interface StockQuote {
   pe_ratio: number;
   sector: string;
   sparkline: number[];
-  timeframes?: Record<'1D' | '1W' | '1M' | '3M' | '1Y' | '5Y', number[]>;
+  timeframes?: Record<'1D' | '1W' | '1M' | '3M' | '1Y' | '5Y', Array<number | { label: string; price: number }>>;
   isSimulated?: boolean;
+  isLive?: boolean;
+  environment?: 'SANDBOX' | 'LIVE';
+  lastUpdated?: string;
 }
 
 export interface StockOrder {

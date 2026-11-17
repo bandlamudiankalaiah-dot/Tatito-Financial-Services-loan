@@ -257,5 +257,13 @@ export const api = {
     apiRequest(`/superapp/support/tickets/${id}`, { method: 'PATCH', body: JSON.stringify(data) }),
   smartSearch: (q: string) =>
     apiRequest(`/superapp/search?q=${encodeURIComponent(q)}`),
+
+  // Live Connections & Market Benchmarks
+  getLiveStatus: () =>
+    apiRequest('/live/status'),
+  getMarketBenchmarks: () =>
+    apiRequest('/live/benchmarks'),
+  requestLiveConnect: (data: { full_name: string; phone: string; topic?: string; preferred_channel?: string }) =>
+    apiRequest('/live/connect-request', { method: 'POST', body: JSON.stringify(data) }),
 };
 

@@ -16,6 +16,7 @@ type TimeframeKey = '1D' | '1W' | '1M' | '3M' | '1Y' | '5Y';
 export const StocksPage: React.FC = () => {
   const { user, isAuthenticated, refreshUser } = useAuth();
   const [stocks, setStocks] = useState<StockQuote[]>([]);
+  const [benchmarks, setBenchmarks] = useState<any>(null);
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
   const [watchlist, setWatchlist] = useState<string[]>([]);
   const [orders, setOrders] = useState<StockOrder[]>([]);
@@ -33,8 +34,9 @@ export const StocksPage: React.FC = () => {
 
   const loadData = async () => {
     try {
-      const [stocksData, portData, watchData, ordersData] = await Promise.all([
+      const [stocksData, benchData, portData, watchData, ordersData] = await Promise.all([
         api.getStocks(),
+        api.getMarketBenchmarks().catch(() => null),
         isAuthenticated ? api.getPortfolio().catch(() => null) : Promise.resolve(null),
         isAuthenticated ? api.getWatchlist().catch(() => []) : Promise.resolve([]),
         isAuthenticated ? api.getStockOrders().catch(() => []) : Promise.resolve([]),
@@ -48,6 +50,7 @@ export const StocksPage: React.FC = () => {
           if (updated) setSelectedStock(updated);
         }
       }
+      if (benchData) setBenchmarks(benchData);
       if (portData) setPortfolio(portData);
       if (Array.isArray(watchData)) setWatchlist(watchData);
       if (Array.isArray(ordersData)) setOrders(ordersData);
@@ -58,7 +61,7 @@ export const StocksPage: React.FC = () => {
 
   useEffect(() => {
     loadData();
-    const interval = setInterval(loadData, 10000); // 10s live quote polling
+    const interval = setInterval(loadData, 15000); // 15s live quote polling
     return () => clearInterval(interval);
   }, [isAuthenticated]);
 
@@ -125,10 +128,16 @@ export const StocksPage: React.FC = () => {
   };
 
   const rawSeries = selectedStock?.timeframes?.[timeframe] || selectedStock?.sparkline || [];
-  const chartData = rawSeries.map((price, idx) => ({
-    time: timeframe === '1D' ? `10:${String(idx * 5).padStart(2, '0')}` : `${timeframe} #${idx + 1}`,
-    price,
-  }));
+  const chartData = rawSeries.map((pt, idx) => {
+    const val = typeof pt === 'object' && pt !== null ? Number(pt.price) : Number(pt);
+    const lbl = typeof pt === 'object' && pt !== null && pt.label
+      ? pt.label
+      : (timeframe === '1D' ? `10:${String(idx * 5).padStart(2, '0')}` : `${timeframe} #${idx + 1}`);
+    return {
+      time: lbl,
+      price: Number.isFinite(val) ? val : 0,
+    };
+  });
 
   const formatINR = (val: number) => '₹' + Number(val).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -172,20 +181,34 @@ export const StocksPage: React.FC = () => {
       {/* Market Benchmarks Bar */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-          <div className="text-[11px] font-semibold text-slate-400 uppercase">NIFTY 50 (Demo)</div>
-          <div className="text-lg font-bold font-tabular text-slate-900 mt-0.5">24,852.15</div>
-          <div className="text-xs font-semibold text-emerald-600 flex items-center gap-0.5 mt-1 font-tabular">
-            <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>+142.30 (+0.58%)</span>
+          <div className="text-[11px] font-semibold text-slate-400 uppercase">
+            NIFTY 50 ({benchmarks?.nifty50?.isLive ? 'NSE Live' : 'Demo'})
+          </div>
+          <div className="text-lg font-bold font-tabular text-slate-900 mt-0.5">
+            {Number(benchmarks?.nifty50?.value ?? 24852.15).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </div>
+          <div className={`text-xs font-semibold flex items-center gap-0.5 mt-1 font-tabular ${(benchmarks?.nifty50?.change ?? 142.3) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+            {(benchmarks?.nifty50?.change ?? 142.3) >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
+            <span>
+              {(benchmarks?.nifty50?.change ?? 142.3) >= 0 ? '+' : ''}
+              {Number(benchmarks?.nifty50?.change ?? 142.3).toFixed(2)} ({(benchmarks?.nifty50?.changePct ?? 0.58) >= 0 ? '+' : ''}{Number(benchmarks?.nifty50?.changePct ?? 0.58).toFixed(2)}%)
+            </span>
           </div>
         </div>
 
         <div className="bg-white p-4 rounded-xl border border-slate-200 shadow-sm">
-          <div className="text-[11px] font-semibold text-slate-400 uppercase">SENSEX (Demo)</div>
-          <div className="text-lg font-bold font-tabular text-slate-900 mt-0.5">81,410.80</div>
-          <div className="text-xs font-semibold text-emerald-600 flex items-center gap-0.5 mt-1 font-tabular">
-            <ArrowUpRight className="w-3.5 h-3.5" />
-            <span>+420.10 (+0.52%)</span>
+          <div className="text-[11px] font-semibold text-slate-400 uppercase">
+            SENSEX ({benchmarks?.sensex?.isLive ? 'BSE Live' : 'Demo'})
+          </div>
+          <div className="text-lg font-bold font-tabular text-slate-900 mt-0.5">
+            {Number(benchmarks?.sensex?.value ?? 81410.80).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+          </div>
+          <div className={`text-xs font-semibold flex items-center gap-0.5 mt-1 font-tabular ${(benchmarks?.sensex?.change ?? 420.1) >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+            {(benchmarks?.sensex?.change ?? 420.1) >= 0 ? <ArrowUpRight className="w-3.5 h-3.5" /> : <ArrowDownRight className="w-3.5 h-3.5" />}
+            <span>
+              {(benchmarks?.sensex?.change ?? 420.1) >= 0 ? '+' : ''}
+              {Number(benchmarks?.sensex?.change ?? 420.1).toFixed(2)} ({(benchmarks?.sensex?.changePct ?? 0.52) >= 0 ? '+' : ''}{Number(benchmarks?.sensex?.changePct ?? 0.52).toFixed(2)}%)
+            </span>
           </div>
         </div>
 

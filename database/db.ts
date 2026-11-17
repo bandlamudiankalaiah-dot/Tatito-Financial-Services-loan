@@ -7,7 +7,7 @@ import path from 'path';
 function isValidPgHost(host?: string): boolean {
   if (!host) return false;
   const h = host.trim().toLowerCase();
-  const invalidPlaceholders = new Set(['', '123', 'undefined', 'null', 'base', 'host', 'localhost', 'example', 'your_host']);
+  const invalidPlaceholders = new Set(['', '123', 'undefined', 'null', 'base', 'host', 'example', 'your_host']);
   return !invalidPlaceholders.has(h);
 }
 
@@ -21,6 +21,26 @@ function isValidDatabaseUrl(url?: string): boolean {
   } catch {
     return false;
   }
+}
+
+function shouldUseSsl(dbUrl?: string, pgHost?: string): boolean | { rejectUnauthorized: boolean } {
+  if (dbUrl) {
+    try {
+      const parsed = new URL(dbUrl);
+      const sslMode = parsed.searchParams.get('sslmode');
+      if (sslMode === 'disable') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (host !== 'localhost' && host !== '127.0.0.1') {
+        return { rejectUnauthorized: false };
+      }
+    } catch {
+      return false;
+    }
+  }
+  if (pgHost && pgHost !== 'localhost' && pgHost !== '127.0.0.1' && !pgHost.startsWith('/cloudsql/')) {
+    return { rejectUnauthorized: false };
+  }
+  return false;
 }
 
 // Sanitize invalid placeholder env vars so node-postgres (pg) does not read bogus defaults (e.g. 'base')
@@ -45,17 +65,24 @@ let postgresConnected = false;
 
 if (isPostgresConfigured) {
   try {
+    const activeUrl = isValidDatabaseUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : undefined;
+    const activeHost = isValidPgHost(process.env.PGHOST)
+      ? process.env.PGHOST
+      : (isValidPgHost(process.env.SQL_HOST) ? process.env.SQL_HOST : undefined);
+    const sslOption = shouldUseSsl(activeUrl, activeHost);
+
     pool = new Pool({
-      connectionString: isValidDatabaseUrl(process.env.DATABASE_URL) ? process.env.DATABASE_URL : undefined,
-      host: isValidPgHost(process.env.PGHOST) ? process.env.PGHOST : (isValidPgHost(process.env.SQL_HOST) ? process.env.SQL_HOST : undefined),
+      connectionString: activeUrl,
+      host: activeHost,
       port: process.env.PGPORT ? parseInt(process.env.PGPORT, 10) : 5432,
       user: process.env.PGUSER || process.env.SQL_USER || 'postgres',
       password: process.env.PGPASSWORD || process.env.SQL_PASSWORD || 'postgres',
       database: process.env.PGDATABASE || process.env.SQL_DB_NAME || 'tatito_finance',
-      max: 10,
-      min: 1,
+      ...(sslOption ? { ssl: sslOption } : {}),
+      max: process.env.VERCEL === '1' ? 3 : 10,
+      min: 0,
       idleTimeoutMillis: 30000,
-      connectionTimeoutMillis: 3000,
+      connectionTimeoutMillis: 4000,
     });
 
     pool.on('error', (err) => {
@@ -658,6 +685,30 @@ export async function initPostgres(): Promise<boolean> {
     }
     return false;
   }
+}
+
+let pgInitPromise: Promise<boolean> | null = null;
+let pgLastAttemptAt = 0;
+
+export function isPostgresConfiguredFlag(): boolean {
+  return isPostgresConfigured;
+}
+
+export async function ensurePostgresInitialized(): Promise<boolean> {
+  if (!pool || !isPostgresConfigured) return false;
+  if (postgresConnected) return true;
+  if (pgInitPromise) return pgInitPromise;
+
+  const now = Date.now();
+  if (pgLastAttemptAt && now - pgLastAttemptAt < 20000) {
+    return false;
+  }
+
+  pgLastAttemptAt = now;
+  pgInitPromise = initPostgres().finally(() => {
+    pgInitPromise = null;
+  });
+  return pgInitPromise;
 }
 
 // Global parameterized query executor

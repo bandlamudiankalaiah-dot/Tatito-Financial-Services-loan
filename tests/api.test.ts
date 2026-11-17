@@ -1198,6 +1198,35 @@ async function runMasterTestSuite() {
       `Logout: ${revokeLogoutRes.status}, Post-Revoke /me: ${postRevokeMeRes.status}`
     );
 
+    // -------------------------------------------------------------------------
+    // TEST 55: Live Connect Status, Benchmarks & Advisor Request Endpoints
+    // -------------------------------------------------------------------------
+    const liveStatusRes = await fetch(`${baseUrl}/api/live/status`);
+    const liveStatusData = await liveStatusRes.json();
+    const liveBenchRes = await fetch(`${baseUrl}/api/live/benchmarks`);
+    const liveBenchData = await liveBenchRes.json();
+    const liveConnectRes = await fetch(`${baseUrl}/api/live/connect-request`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        full_name: 'Srinivasulu Naidu',
+        phone: '9848012345',
+        topic: 'Home Loan Kadapa Branch Enquiry',
+        preferred_channel: 'Branch RM Callback'
+      })
+    });
+    const liveConnectData = await liveConnectRes.json();
+    assert(
+      'Live Connect: /api/live/status, /api/live/benchmarks, and /api/live/connect-request return valid responses',
+      liveStatusRes.status === 200 &&
+        liveStatusData.status === 'ok' &&
+        liveBenchRes.status === 200 &&
+        typeof liveBenchData.nifty50?.value === 'number' &&
+        liveConnectRes.status === 201 &&
+        liveConnectData.status === 'SCHEDULED',
+      `Status: ${liveStatusRes.status}, Bench: ${liveBenchRes.status}, Connect: ${liveConnectRes.status}`
+    );
+
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     console.log('📡 In-process test server closed.\n');

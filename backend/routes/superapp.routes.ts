@@ -2,6 +2,7 @@ import { Router } from 'express';
 import type { Request, Response } from 'express';
 import { dbRepository, relationalDB, logAudit } from '../../database/db.ts';
 import { requireAuth, requireRole, type AuthenticatedRequest } from '../middleware/auth.ts';
+import { marketDataAdapter } from '../../integrations/index.ts';
 
 const router = Router();
 
@@ -831,13 +832,20 @@ router.post('/insurance/apply', requireAuth, (req: AuthenticatedRequest, res: Re
 });
 
 // 7. DIGITAL GOLD & SAVINGS VAULT
-router.get('/gold', requireAuth, (_req: AuthenticatedRequest, res: Response) => {
-  const val = Math.round(superStore.goldVault.gramsHeld * superStore.goldVault.liveRatePerGram24K);
+router.get('/gold', requireAuth, async (_req: AuthenticatedRequest, res: Response) => {
+  const benchmarks = await marketDataAdapter.getMarketBenchmarks();
+  const effectiveRate = benchmarks.gold24kPerGramInr.isLive
+    ? benchmarks.gold24kPerGramInr.value
+    : superStore.goldVault.liveRatePerGram24K;
+  superStore.goldVault.liveRatePerGram24K = effectiveRate;
+  const val = Math.round(superStore.goldVault.gramsHeld * effectiveRate);
   return res.json({
     is_simulated: true,
-    disclaimer: 'DIGITAL GOLD DISCLOSURE: Gold prices, gram balances, and vault statements in this prototype are simulated for demonstration. We do not simulate actual physical bullion ownership without an authorized MMTC-PAMP / SafeGold partner integration.',
-    live_rate_24k_per_gram: superStore.goldVault.liveRatePerGram24K,
-    purity: '24K (99.9% Indicative Sandbox)',
+    rate_is_live: benchmarks.gold24kPerGramInr.isLive,
+    rate_source: benchmarks.gold24kPerGramInr.isLive ? 'LIVE_SPOT_REFERENCE' : 'SANDBOX_STATIC',
+    disclaimer: 'DIGITAL GOLD DISCLOSURE: Vault gram balances and gold orders in this prototype are simulated for demonstration. We do not simulate actual physical bullion ownership without an authorized MMTC-PAMP / SafeGold partner integration.',
+    live_rate_24k_per_gram: effectiveRate,
+    purity: '24K (99.9% Indicative)',
     grams_held: Number(superStore.goldVault.gramsHeld.toFixed(4)),
     current_valuation: val,
     monthly_sip_amount: superStore.goldVault.monthlySipAmount,

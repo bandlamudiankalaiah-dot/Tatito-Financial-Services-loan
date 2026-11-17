@@ -6,7 +6,7 @@ import path from 'path';
 import fs from 'fs';
 
 // Database & Relational Store
-import { dbRepository, initPostgres, isPostgresConnected, DatabaseUnavailableError } from './database/db.ts';
+import { dbRepository, initPostgres, ensurePostgresInitialized, isPostgresConnected, isPostgresConfiguredFlag, DatabaseUnavailableError } from './database/db.ts';
 
 // Route Modules
 import authRoutes from './backend/routes/auth.routes.ts';
@@ -19,6 +19,7 @@ import adminRoutes from './backend/routes/admin.routes.ts';
 import agentsRoutes from './backend/routes/agents.routes.ts';
 import notificationsRoutes from './backend/routes/notifications.routes.ts';
 import superappRoutes from './backend/routes/superapp.routes.ts';
+import liveRoutes from './backend/routes/live.routes.ts';
 
 import { getJwtSecret } from './backend/middleware/auth.ts';
 import { apiRateLimiter } from './backend/middleware/rateLimiter.ts';
@@ -61,14 +62,25 @@ app.use(cors({
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 app.use('/api', apiRateLimiter);
+app.use('/api', async (_req: Request, _res: Response, next: NextFunction) => {
+  if (process.env.NODE_ENV !== 'test') {
+    await ensurePostgresInitialized();
+  }
+  next();
+});
 
 // Health Check
-app.get('/api/health', (req: Request, res: Response) => {
+app.get('/api/health', async (_req: Request, res: Response) => {
+  if (process.env.NODE_ENV !== 'test') {
+    await ensurePostgresInitialized();
+  }
   const isPg = isPostgresConnected();
   res.json({
     status: 'healthy',
     service: 'Tatito Financial Services Full-Stack API',
+    runtime: process.env.VERCEL === '1' ? 'vercel_serverless' : 'node_express',
     database_mode: isPg ? 'PostgreSQL (Connected)' : 'Persistent Fallback Relational Store',
+    postgres_configured: isPostgresConfiguredFlag(),
     postgres_connected: isPg,
     branch: 'Kadapa Central Hub, Andhra Pradesh',
     timestamp: new Date().toISOString()
@@ -130,6 +142,7 @@ app.use('/api/reports', (req, res, next) => {
 app.use('/api/agents', agentsRoutes);
 app.use('/api/notifications', notificationsRoutes);
 app.use('/api/superapp', superappRoutes);
+app.use('/api/live', liveRoutes);
 
 // Contact / Enquiries endpoint
 app.post('/api/contact', (req: Request, res: Response) => {
