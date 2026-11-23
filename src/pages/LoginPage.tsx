@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 
 export const LoginPage: React.FC = () => {
-  const { login, mockOtpLogin, mobileOtpLogin, quickLogin } = useAuth();
+  const { login, mockOtpLogin, mobileOtpLogin, quickLogin, sessionNotice, retrySessionCheck, clearSessionNotice } = useAuth();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
   const redirect = searchParams.get('redirect') || '/dashboard';
@@ -18,10 +18,18 @@ export const LoginPage: React.FC = () => {
   const [password, setPassword] = useState<string>('Password@123');
   const [otp, setOtp] = useState<string>('123456');
   const [mobileNumber, setMobileNumber] = useState<string>('9876543210');
-  const [mobileOtp, setMobileOtp] = useState<string>('123456');
+  const [mobileOtp, setMobileOtp] = useState<string>('');
+  const [mobileChallengeId, setMobileChallengeId] = useState<string | null>(null);
+  const [resendCooldown, setResendCooldown] = useState<number>(0);
   const [mobileOtpSentMsg, setMobileOtpSentMsg] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
   const [errorMsg, setErrorMsg] = useState<string>('');
+
+  React.useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const t = window.setTimeout(() => setResendCooldown((c) => Math.max(0, c - 1)), 1000);
+    return () => window.clearTimeout(t);
+  }, [resendCooldown]);
 
   // Forgot / Reset Password Modal State
   const [resetModalOpen, setResetModalOpen] = useState<boolean>(false);
@@ -67,15 +75,29 @@ export const LoginPage: React.FC = () => {
     }
   };
 
+  const formatNormalizedIndianMobile = (input: string) => {
+    const digits = input.replace(/\D/g, '');
+    const tenDigit = digits.length > 10 ? digits.slice(-10) : digits;
+    return `+91${tenDigit}`;
+  };
+
   const handleRequestMobileOtp = async () => {
     setLoading(true);
     setErrorMsg('');
     setMobileOtpSentMsg('');
     try {
-      const res = await api.requestMobileOtp(mobileNumber);
-      setMobileOtpSentMsg(res.message || 'Sandbox OTP dispatched (use 123456).');
+      const normalizedMobile = formatNormalizedIndianMobile(mobileNumber);
+      const res = await api.requestMobileOtp(normalizedMobile);
+      if (res?.status !== 'OTP_SENT' || !res?.challenge_id) {
+        throw new Error(res?.detail || res?.message || 'SMS provider did not accept the OTP request.');
+      }
+      setMobileChallengeId(res.challenge_id);
+      setResendCooldown(Number(res.resend_available_in_seconds || 30));
+      setMobileOtpSentMsg(
+        res.message || `Verification OTP sent to ${res.mobile_masked || normalizedMobile} via ${res.provider || 'SMS Gateway'}.`
+      );
     } catch (err: any) {
-      setErrorMsg(err.message || 'Could not dispatch mobile OTP.');
+      setErrorMsg(err.message || 'Could not send SMS OTP. Check SMS provider configuration and try again.');
     } finally {
       setLoading(false);
     }
@@ -86,7 +108,8 @@ export const LoginPage: React.FC = () => {
     setLoading(true);
     setErrorMsg('');
     try {
-      const loggedUser = await mobileOtpLogin(mobileNumber, mobileOtp);
+      const normalizedMobile = formatNormalizedIndianMobile(mobileNumber);
+      const loggedUser = await mobileOtpLogin(normalizedMobile, mobileOtp.trim(), mobileChallengeId || undefined);
       routeByRole(loggedUser.role);
     } catch (err: any) {
       setErrorMsg(err.message || 'Mobile OTP verification failed.');
@@ -195,6 +218,32 @@ export const LoginPage: React.FC = () => {
           </button>
         </div>
 
+        {sessionNotice && (
+          <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{sessionNotice.message}</span>
+            </div>
+            {sessionNotice.type === 'transient' ? (
+              <button
+                type="button"
+                onClick={() => void retrySessionCheck()}
+                className="px-2 py-1 text-[11px] font-bold bg-slate-900 text-white rounded-md shrink-0"
+              >
+                Retry
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={clearSessionNotice}
+                className="text-[11px] underline shrink-0"
+              >
+                Dismiss
+              </button>
+            )}
+          </div>
+        )}
+
         {errorMsg && (
           <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-700 flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
@@ -256,8 +305,8 @@ export const LoginPage: React.FC = () => {
           </form>
         ) : authMethod === 'mobileOtp' ? (
           <form onSubmit={handleMobileOtpLogin} className="space-y-4 text-xs">
-            <div className="p-3 bg-teal-50 border border-teal-200 rounded-xl text-[11px] text-teal-900 leading-relaxed">
-              <strong>Mobile OTP (Sandbox Mode):</strong> Dispatches a simulated SMS OTP in development. Use code <strong>123456</strong> to verify +91 numbers.
+            <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl text-[11px] text-slate-700 leading-relaxed">
+              <strong>SMS OTP Sign-In (+91):</strong> Enter your registered 10-digit Indian mobile number to receive a 6-digit single-use verification code via our configured SMS gateway (valid for 5 minutes).
             </div>
 
             {mobileOtpSentMsg && (
@@ -268,50 +317,67 @@ export const LoginPage: React.FC = () => {
             )}
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">10-Digit Mobile Number (+91)</label>
+              <label className="block font-semibold text-slate-700 mb-1">Registered Indian Mobile Number</label>
               <div className="flex gap-2">
-                <div className="relative flex-1">
-                  <Smartphone className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+                <div className="relative flex-1 flex items-center">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-2 border border-r-0 border-slate-300 rounded-l-lg bg-slate-100 text-slate-700 font-mono font-semibold">
+                    <Smartphone className="w-3.5 h-3.5 text-slate-500" />
+                    +91
+                  </span>
                   <input
                     type="tel"
                     required
-                    maxLength={10}
+                    maxLength={14}
                     value={mobileNumber}
-                    onChange={e => setMobileNumber(e.target.value.replace(/\D/g, '').slice(0, 10))}
+                    onChange={(e) => {
+                      const digits = e.target.value.replace(/\D/g, '');
+                      const normalized10 =
+                        digits.length === 12 && digits.startsWith('91')
+                          ? digits.slice(2)
+                          : digits.length === 11 && digits.startsWith('0')
+                          ? digits.slice(1)
+                          : digits.slice(0, 10);
+                      setMobileNumber(normalized10);
+                    }}
                     placeholder="9876543210"
-                    className="w-full pl-9 pr-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 font-mono"
+                    className="w-full px-3 py-2 border border-slate-300 rounded-r-lg focus:ring-2 focus:ring-teal-500 focus:outline-none font-mono"
                   />
                 </div>
                 <button
                   type="button"
-                  disabled={loading || mobileNumber.length < 10}
+                  disabled={loading || mobileNumber.length !== 10 || resendCooldown > 0}
                   onClick={handleRequestMobileOtp}
-                  className="px-3 py-2 font-bold bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 rounded-lg whitespace-nowrap disabled:opacity-50"
+                  className="px-3 py-2 font-bold bg-slate-100 hover:bg-slate-200 text-slate-900 border border-slate-200 rounded-lg whitespace-nowrap disabled:opacity-50 cursor-pointer"
                 >
-                  Send OTP
+                  {resendCooldown > 0
+                    ? `Resend (${resendCooldown}s)`
+                    : mobileChallengeId
+                    ? 'Resend OTP'
+                    : 'Send OTP'}
                 </button>
               </div>
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700 mb-1">6-Digit OTP Code</label>
+              <label className="block font-semibold text-slate-700 mb-1">6-Digit SMS OTP</label>
               <input
                 type="text"
+                inputMode="numeric"
                 required
                 maxLength={6}
                 value={mobileOtp}
-                onChange={e => setMobileOtp(e.target.value)}
-                placeholder="123456"
+                onChange={(e) => setMobileOtp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                placeholder="Enter 6-digit OTP"
                 className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-teal-500 font-mono text-center tracking-widest font-bold text-sm"
               />
             </div>
 
             <button
               type="submit"
-              disabled={loading || mobileNumber.length < 10}
-              className="w-full py-2.5 text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-xl transition-colors shadow-sm disabled:opacity-50"
+              disabled={loading || mobileNumber.length !== 10 || mobileOtp.length !== 6 || !mobileChallengeId}
+              className="w-full py-2.5 text-xs font-bold text-white bg-teal-600 hover:bg-teal-700 rounded-xl transition-colors shadow-sm disabled:opacity-50 cursor-pointer"
             >
-              {loading ? 'Verifying Mobile OTP...' : 'Verify & Sign In with Mobile'}
+              {loading ? 'Verifying SMS OTP...' : 'Verify OTP & Sign In'}
             </button>
           </form>
         ) : (

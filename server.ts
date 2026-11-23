@@ -29,11 +29,25 @@ import { apiRateLimiter } from './backend/middleware/rateLimiter.ts';
 
 export const app = express();
 app.disable('x-powered-by');
-const envPort = process.env.DEFAULT_APP_PORT || process.env.PORT || '3000';
+
+function getCliArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && process.argv[idx + 1] && !process.argv[idx + 1].startsWith('--')) {
+    return process.argv[idx + 1];
+  }
+  const eqPrefix = `${flag}=`;
+  const eqMatch = process.argv.find((arg) => arg.startsWith(eqPrefix));
+  return eqMatch ? eqMatch.slice(eqPrefix.length) : undefined;
+}
+
+const cliPort = getCliArg('--port');
+const cliHost = getCliArg('--host');
+const envPort = cliPort || process.env.DEFAULT_APP_PORT || process.env.PORT || '3000';
 const parsedPort = parseInt(envPort, 10);
 // In this container environment, nginx runs on 8080 and proxies to 3000.
 // If PORT is 8080 or invalid, bind to 3000 as required.
 const PORT = (parsedPort === 8080 && process.env.NGINX_PORT === '8080') ? 3000 : (parsedPort || 3000);
+const HOST = cliHost || process.env.HOST || '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 
 // Security Headers
@@ -217,6 +231,11 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
 
 // Static Web Serving & Development Server
 export async function startServer() {
+  // Validate server-only JWT signing/verification secret on startup
+  getJwtSecret();
+  if (!process.env.JWT_SECRET && process.env.NODE_ENV !== 'production') {
+    console.warn('[Auth] JWT_SECRET environment variable is not set; using local development fallback secret.');
+  }
   await initPostgres();
   const isProd = process.env.NODE_ENV === 'production';
   const distPath = path.resolve(process.cwd(), 'dist');
@@ -241,8 +260,8 @@ export async function startServer() {
     });
   }
 
-  const httpServer = app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Tatito Financial Services Full-Stack Server running at http://0.0.0.0:${PORT}`);
+  const httpServer = app.listen(PORT, HOST, () => {
+    console.log(`Tatito Financial Services Full-Stack Server running at http://${HOST}:${PORT}`);
   });
 
   const wss = new WebSocketServer({ server: httpServer, path: '/ws/notifications' });

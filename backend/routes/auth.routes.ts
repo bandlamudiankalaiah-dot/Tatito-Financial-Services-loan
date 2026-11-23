@@ -4,6 +4,12 @@ import { dbRepository, logAudit } from '../../database/db.ts';
 import { generateToken, hashPassword, verifyPassword, requireAuth, revokeToken, type AuthenticatedRequest } from '../middleware/auth.ts';
 import { authRateLimiter, resetAuthRateLimit } from '../middleware/rateLimiter.ts';
 import { superStore, recordUserSessionAndHistory } from '../services/superStore.ts';
+import {
+  normalizeIndianMobile,
+  sendLoginOtpChallenge,
+  verifyLoginOtpChallenge,
+  OtpServiceError,
+} from '../services/smsOtpService.ts';
 
 const router = Router();
 
@@ -41,11 +47,13 @@ router.post('/register', authRateLimiter, async (req: Request, res: Response) =>
 
     const hashedPassword = await hashPassword(password);
 
+    const normalizedMobile = normalizeIndianMobile(phone);
+
     // Public registration strictly assigns 'customer' role
     const newUser = await dbRepository.users.create({
       full_name: full_name.trim(),
       email: cleanEmail,
-      phone: phone.trim(),
+      phone: normalizedMobile ? normalizedMobile.e164 : phone.trim(),
       password_hash: hashedPassword,
       role: 'customer',
       wallet_balance: 25000.00
@@ -153,55 +161,108 @@ router.post('/login', authRateLimiter, async (req: Request, res: Response) => {
   }
 });
 
-// POST /api/auth/request-otp (Mobile Number OTP via Sandbox in dev or SMS partner in prod)
+// POST /api/auth/request-otp (Real SMS OTP Delivery via configured server SMS gateway)
 router.post('/request-otp', authRateLimiter, async (req: Request, res: Response) => {
-  const { mobile } = req.body;
-  const cleanPhone = String(mobile || '').replace(/\D/g, '').slice(-10);
-  if (cleanPhone.length !== 10) {
-    return res.status(400).json({ error: 'Validation Error', detail: 'Please provide a valid 10-digit Indian mobile number.' });
-  }
-  const hasSmsPartner = Boolean(process.env.SMS_PROVIDER_KEY && !process.env.SMS_PROVIDER_KEY.includes('your_'));
-  return res.json({
-    status: hasSmsPartner ? 'OTP_DISPATCHED_SMS' : 'OTP_DISPATCHED_SANDBOX',
-    is_sandbox: !hasSmsPartner,
-    is_simulated: !hasSmsPartner,
-    mobile: cleanPhone,
-    sandbox_otp_hint: !hasSmsPartner ? '123456' : undefined,
-    expires_in_seconds: 300,
-    message: hasSmsPartner
-      ? `OTP sent to +91 ${cleanPhone} via authorized SMS gateway.`
-      : `Development Sandbox OTP dispatched for +91 ${cleanPhone}. Use 123456 or 849201 to verify.`
-  });
-});
-
-// POST /api/auth/login-otp (Mobile OTP Sign-In)
-router.post('/login-otp', authRateLimiter, async (req: Request, res: Response) => {
   try {
-    const { mobile, otp, full_name } = req.body;
-    const cleanPhone = String(mobile || '').replace(/\D/g, '').slice(-10);
-    if (cleanPhone.length !== 10) {
-      return res.status(400).json({ error: 'Validation Error', detail: 'Valid 10-digit mobile number is required.' });
-    }
-    if (otp !== '123456' && otp !== '849201') {
-      return res.status(400).json({ error: 'OTP Verification Failed', detail: 'Invalid OTP code. Use 123456 or 849201 in Development Sandbox.' });
+    const normalized = normalizeIndianMobile(req.body?.mobile);
+    if (!normalized) {
+      return res.status(400).json({
+        error: 'Validation Error',
+        code: 'INVALID_MOBILE',
+        detail: 'Please provide a valid 10-digit Indian mobile number (with or without +91).'
+      });
     }
 
-    let user = await dbRepository.users.findByPhone(cleanPhone);
+    const user = await dbRepository.users.findByPhone(normalized.e164);
     if (!user) {
-      const randomPwd = `TatitoOtp@${Date.now()}`;
-      const hashed = await hashPassword(randomPwd);
-      user = await dbRepository.users.create({
-        full_name: full_name ? String(full_name).trim() : `Tatito User ${cleanPhone.slice(-4)}`,
-        email: `mobile.${cleanPhone}@tatito.in`,
-        phone: cleanPhone,
-        password_hash: hashed,
-        role: 'customer',
-        wallet_balance: 25000.00
+      return res.status(404).json({
+        error: 'Account Not Found',
+        code: 'MOBILE_NOT_REGISTERED',
+        detail: `No registered account found for ${normalized.masked}. Please register first.`
       });
     }
 
     if (!user.is_active) {
-      return res.status(403).json({ error: 'Forbidden', detail: 'Account has been deactivated. Contact branch.' });
+      return res.status(403).json({
+        error: 'Forbidden',
+        code: 'ACCOUNT_DISABLED',
+        detail: 'Account has been deactivated. Contact branch.'
+      });
+    }
+
+    const dispatch = await sendLoginOtpChallenge({
+      mobile: normalized,
+      userId: user.id
+    });
+
+    logAudit(user.id, 'LOGIN_OTP_SENT', 'users', String(user.id), {
+      provider: dispatch.provider,
+      delivery_status: dispatch.deliveryStatus,
+      mobile_masked: normalized.masked
+    });
+
+    return res.json({
+      status: 'OTP_SENT',
+      provider: dispatch.provider,
+      delivery_status: dispatch.deliveryStatus,
+      provider_message_id: dispatch.providerMessageId,
+      challenge_id: dispatch.challengeId,
+      mobile_e164: normalized.e164,
+      mobile_masked: normalized.masked,
+      expires_in_seconds: dispatch.expiresInSeconds,
+      resend_available_in_seconds: dispatch.resendAvailableInSeconds,
+      message: `Verification OTP sent to ${normalized.masked} via ${dispatch.provider} (${dispatch.deliveryStatus}).`
+    });
+  } catch (err: any) {
+    if (err instanceof OtpServiceError) {
+      return res.status(err.statusCode).json({
+        error: err.code === 'SMS_PROVIDER_NOT_CONFIGURED' ? 'SMS Provider Not Configured' : 'OTP Request Failed',
+        code: err.code,
+        detail: err.message,
+        ...err.extra
+      });
+    }
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: 'Service Unavailable', detail: err.message });
+    }
+    return res.status(500).json({ error: 'OTP Request Failed', detail: 'Unable to process OTP request right now.' });
+  }
+});
+
+// POST /api/auth/login-otp (Mobile OTP Verification & Session Sign-In)
+router.post('/login-otp', authRateLimiter, async (req: Request, res: Response) => {
+  try {
+    const { mobile, otp, challenge_id } = req.body || {};
+    const normalized = normalizeIndianMobile(mobile);
+    if (!normalized) {
+      return res.status(400).json({
+        error: 'Validation Error',
+        code: 'INVALID_MOBILE',
+        detail: 'Valid 10-digit Indian mobile number (+91) is required.'
+      });
+    }
+
+    const verification = await verifyLoginOtpChallenge({
+      mobile: normalized,
+      otp: String(otp || ''),
+      challengeId: challenge_id ? String(challenge_id) : undefined
+    });
+
+    const user = await dbRepository.users.findById(verification.userId);
+    if (!user) {
+      return res.status(404).json({
+        error: 'Account Not Found',
+        code: 'MOBILE_NOT_REGISTERED',
+        detail: 'Registered user account not found.'
+      });
+    }
+
+    if (!user.is_active) {
+      return res.status(403).json({
+        error: 'Forbidden',
+        code: 'ACCOUNT_DISABLED',
+        detail: 'Account has been deactivated. Contact branch.'
+      });
     }
 
     resetAuthRateLimit(req);
@@ -210,21 +271,35 @@ router.post('/login-otp', authRateLimiter, async (req: Request, res: Response) =
 
     recordUserSessionAndHistory({
       userId: user.id,
-      emailOrPhone: `+91 ${cleanPhone}`,
-      channel: 'MOBILE_OTP_SANDBOX',
+      emailOrPhone: normalized.e164,
+      channel: 'MOBILE_OTP_SMS',
       ip: req.ip,
       userAgent: req.headers['user-agent'],
       status: 'SUCCESS'
     });
-    logAudit(user.id, 'LOGIN_OTP_SANDBOX', 'users', String(user.id), { phone: cleanPhone });
+    logAudit(user.id, 'LOGIN_OTP_VERIFIED', 'users', String(user.id), {
+      mobile_masked: normalized.masked,
+      provider: verification.provider
+    });
 
     return res.json({
       access_token: token,
       token_type: 'bearer',
-      is_simulated_otp: true,
+      delivery_provider: verification.provider,
       user: safeUser
     });
   } catch (err: any) {
+    if (err instanceof OtpServiceError) {
+      return res.status(err.statusCode).json({
+        error: 'OTP Verification Failed',
+        code: err.code,
+        detail: err.message,
+        ...err.extra
+      });
+    }
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: 'Service Unavailable', detail: err.message });
+    }
     return res.status(err.statusCode || 500).json({ error: 'OTP Login Failed', detail: err.message });
   }
 });

@@ -741,14 +741,32 @@ export const dbRepository = {
     },
     async findByPhone(phone: string) {
       checkDatabaseAccess();
-      const cleanPhone = String(phone).replace(/\D/g, '').slice(-10);
-      if (!cleanPhone) return null;
+      const raw = String(phone || '').trim();
+      if (raw.startsWith('+') && !raw.startsWith('+91')) {
+        return null;
+      }
+      const digits = raw.replace(/\D/g, '');
+      let cleanPhone = '';
+      if (digits.length === 10) cleanPhone = digits;
+      else if (digits.length === 11 && digits.startsWith('0')) cleanPhone = digits.slice(1);
+      else if (digits.length === 12 && digits.startsWith('91')) cleanPhone = digits.slice(2);
+      if (!/^[6-9]\d{9}$/.test(cleanPhone)) return null;
+
+      const variants = [cleanPhone, `91${cleanPhone}`, `0${cleanPhone}`];
       if (postgresConnected) {
-        const res = await dbQuery('SELECT * FROM users WHERE RIGHT(REGEXP_REPLACE(phone, \'\\D\', \'\', \'g\'), 10) = $1 LIMIT 1', [cleanPhone]);
+        const res = await dbQuery(
+          "SELECT * FROM users WHERE REGEXP_REPLACE(phone, '\\D', '', 'g') = ANY($1::text[]) LIMIT 1",
+          [variants]
+        );
         if (res.rows.length > 0) return res.rows[0];
         return null;
       }
-      return relationalDB.users.find(u => String(u.phone || '').replace(/\D/g, '').slice(-10) === cleanPhone) || null;
+      return (
+        relationalDB.users.find((u) => {
+          const uDigits = String(u.phone || '').replace(/\D/g, '');
+          return variants.includes(uDigits);
+        }) || null
+      );
     },
     async findById(id: number) {
       checkDatabaseAccess();

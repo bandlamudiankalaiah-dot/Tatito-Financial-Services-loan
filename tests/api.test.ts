@@ -1228,39 +1228,38 @@ async function runMasterTestSuite() {
     );
 
     // -------------------------------------------------------------------------
-    // TEST 56: Mobile OTP Login, Sessions, Login History & Change Password
+    // TEST 56: Unconfigured SMS OTP Fails Safely + Device Sessions & Login History
     // -------------------------------------------------------------------------
-    const otpReqRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+    const unconfOtpReqRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mobile: '9876543210' })
+      body: JSON.stringify({ mobile: '+91 98765-43210' })
     });
-    const otpReqData = await otpReqRes.json();
-    const otpLoginRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+    const unconfOtpReqData = await unconfOtpReqRes.json();
+    const unregisteredOtpRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ mobile: '9876543210', otp: '123456' })
+      body: JSON.stringify({ mobile: '9999900000' })
     });
-    const otpLoginData = await otpLoginRes.json();
     const sessionsRes = await fetch(`${baseUrl}/api/auth/sessions`, {
-      headers: { 'Authorization': `Bearer ${otpLoginData.access_token}` }
+      headers: { 'Authorization': `Bearer ${customerToken}` }
     });
     const sessionsData = await sessionsRes.json();
     const loginHistRes = await fetch(`${baseUrl}/api/auth/login-history`, {
-      headers: { 'Authorization': `Bearer ${otpLoginData.access_token}` }
+      headers: { 'Authorization': `Bearer ${customerToken}` }
     });
     const loginHistData = await loginHistRes.json();
     assert(
-      'Auth Super-App: Mobile OTP request, OTP login, device sessions & login history verified',
-      otpReqRes.status === 200 &&
-        otpReqData.is_simulated === true &&
-        otpLoginRes.status === 200 &&
-        Boolean(otpLoginData.access_token) &&
+      'Auth Super-App: Unconfigured SMS gateway returns 503 (never fakes sent), unregistered returns 404, sessions & history work',
+      unconfOtpReqRes.status === 503 &&
+        unconfOtpReqData.code === 'SMS_PROVIDER_NOT_CONFIGURED' &&
+        !unconfOtpReqData.sandbox_otp_hint &&
+        unregisteredOtpRes.status === 404 &&
         sessionsRes.status === 200 &&
         Array.isArray(sessionsData.sessions) &&
         loginHistRes.status === 200 &&
         Array.isArray(loginHistData.history),
-      `ReqOTP: ${otpReqRes.status}, LoginOTP: ${otpLoginRes.status}, Sessions: ${sessionsRes.status}`
+      `UnconfOTP: ${unconfOtpReqRes.status}/${unconfOtpReqData.code}, Unreg: ${unregisteredOtpRes.status}, Sessions: ${sessionsRes.status}`
     );
 
     // -------------------------------------------------------------------------
@@ -1430,6 +1429,269 @@ async function runMasterTestSuite() {
         swaggerHtmlRes.status === 200,
       `Mon: ${monRes.status}, Risk: ${riskMonRes.status}, OpenAPI: ${openApiRes.status}, Docs: ${swaggerHtmlRes.status}`
     );
+
+    // -------------------------------------------------------------------------
+    // TEST 61: Session Verification Failure, Expiry Claims & Fresh Re-Login
+    // -------------------------------------------------------------------------
+    const jwtMod = await import('jsonwebtoken');
+    const secretForTest = process.env.JWT_SECRET || 'tatito-kadapa-dev-secret-key-only-2026';
+    const expiredJwt = jwtMod.default.sign(
+      { userId: 1, email: 'ramesh@tatito.in', role: 'customer' },
+      secretForTest,
+      { expiresIn: -10, algorithm: 'HS256', issuer: 'tatito-financial-services', jwtid: 'test-expired-jti' }
+    );
+    const expiredMeRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { 'Authorization': `Bearer ${expiredJwt}` }
+    });
+    const expiredMeData = await expiredMeRes.json();
+
+    const tamperedMeRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { 'Authorization': 'Bearer invalid.jwt.token' }
+    });
+    const tamperedMeData = await tamperedMeRes.json();
+
+    const reloginRes = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'ramesh@tatito.in', password: 'Password@123' })
+    });
+    const reloginData = await reloginRes.json();
+    const freshMeRes = await fetch(`${baseUrl}/api/auth/me`, {
+      headers: { 'Authorization': `Bearer ${reloginData.access_token}` }
+    });
+    const freshMeData = await freshMeRes.json();
+    assert(
+      'Session Lifecycle: Expired/invalid JWTs return 401 with structured code & message; fresh login restores /api/auth/me',
+      expiredMeRes.status === 401 &&
+        expiredMeData.code === 'TOKEN_EXPIRED' &&
+        expiredMeData.detail === 'Your session expired. Please sign in again.' &&
+        tamperedMeRes.status === 401 &&
+        tamperedMeData.code === 'TOKEN_INVALID' &&
+        freshMeRes.status === 200 &&
+        freshMeData.email === 'ramesh@tatito.in',
+      `Expired: ${expiredMeRes.status}/${expiredMeData.code}, Tampered: ${tamperedMeRes.status}/${tamperedMeData.code}, Fresh: ${freshMeRes.status}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 62: Real-Time Partner API Gateways, Live Scenarios & Webhook Gate
+    // -------------------------------------------------------------------------
+    const gwRes = await fetch(`${baseUrl}/api/live/gateways`);
+    const gwData = await gwRes.json();
+    const scenRes = await fetch(`${baseUrl}/api/live/scenarios/trigger`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${reloginData.access_token}`
+      },
+      body: JSON.stringify({ scenario: 'UPI_INCOMING_CREDIT', amount: 1550 })
+    });
+    const scenData = await scenRes.json();
+    const whRes = await fetch(`${baseUrl}/api/live/webhooks/gateway`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        transaction_ref: scenData.reference,
+        status: 'SETTLED',
+        event_type: 'PAYMENT_STATUS_CALLBACK',
+        amount: 1550
+      })
+    });
+    const whData = await whRes.json();
+    assert(
+      'Real-Time Gateways: /api/live/gateways, /api/live/scenarios/trigger, and /api/live/webhooks/gateway succeed',
+      gwRes.status === 200 &&
+        Array.isArray(gwData.gateways) &&
+        gwData.gateways.length >= 9 &&
+        scenRes.status === 201 &&
+        scenData.status === 'SCENARIO_DISPATCHED' &&
+        whRes.status === 200 &&
+        whData.status === 'WEBHOOK_ACCEPTED' &&
+        whData.updated_transaction === true,
+      `Gateways: ${gwData.gateways?.length}, Scenario: ${scenRes.status}, Webhook: ${whRes.status}/${whData.updated_transaction}`
+    );
+
+    // -------------------------------------------------------------------------
+    // TEST 63: Full SMS OTP Login Lifecycle (E.164 +91, Provider Rejection,
+    //          Attempt Limits, Expiry, Resend Cooldown/Cap, Single Use & Restore)
+    // -------------------------------------------------------------------------
+    const smsOtpHelpers = await import('../backend/services/smsOtpService.ts');
+    smsOtpHelpers._testOnlyResetOtpStore();
+
+    let rejectSmsFromProvider = true;
+    let lastSmsPayload: any = null;
+    const smsGatewayMock = http.createServer((req, res) => {
+      let body = '';
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        const parsed = JSON.parse(body || '{}');
+        if (rejectSmsFromProvider) {
+          res.writeHead(502, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ status: 'rejected', message: 'DND template mismatch at carrier' }));
+          return;
+        }
+        lastSmsPayload = parsed;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ message_id: `MSG-${Date.now()}`, delivery_status: 'QUEUED' }));
+      });
+    });
+
+    await new Promise<void>((resolve) => smsGatewayMock.listen(0, '127.0.0.1', resolve));
+    const smsPort = (smsGatewayMock.address() as any).port;
+    const prevSmsUrl = process.env.SMS_PROVIDER_URL;
+    const prevSmsKey = process.env.SMS_PROVIDER_KEY;
+    const prevSmsName = process.env.SMS_PROVIDER_NAME;
+
+    try {
+      process.env.SMS_PROVIDER_URL = `http://127.0.0.1:${smsPort}/send`;
+      process.env.SMS_PROVIDER_KEY = 'test-server-sms-gateway-key-001';
+      process.env.SMS_PROVIDER_NAME = 'Test SMS Gateway';
+
+      // A. Provider rejection must fail with 502 and never return OTP_SENT
+      const rejRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '9876543210' })
+      });
+      const rejData = await rejRes.json();
+
+      // B. Provider acceptance normalizes mobile to +919876543210, omits OTP from response, works even with stale Auth header
+      rejectSmsFromProvider = false;
+      const sendRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer expired.stale.token'
+        },
+        body: JSON.stringify({ mobile: '09876543210' })
+      });
+      const sendData = await sendRes.json();
+      const capturedOtp1 = String(lastSmsPayload?.otp || '');
+
+      // C. Immediate resend hits 30s cooldown (429)
+      const cooldownRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '+91 9876543210' })
+      });
+      const cooldownData = await cooldownRes.json();
+
+      // D. 5 wrong attempts lock out challenge (400 then 429)
+      let lockedStatus = 0;
+      let lockedCode = '';
+      for (let i = 0; i < 5; i++) {
+        const badVerify = await fetch(`${baseUrl}/api/auth/login-otp`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ mobile: '+919876543210', otp: '000000', challenge_id: sendData.challenge_id })
+        });
+        const badBody = await badVerify.json();
+        lockedStatus = badVerify.status;
+        lockedCode = badBody.code;
+      }
+
+      // E. Resend after cooldown, test expired challenge fails cleanly with OTP_EXPIRED
+      smsOtpHelpers._testOnlyBypassResendCooldown('+919876543210');
+      const resendRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '919876543210' })
+      });
+      const resendData = await resendRes.json();
+      const capturedOtp2 = String(lastSmsPayload?.otp || '');
+      smsOtpHelpers._testOnlyForceExpireChallenge(resendData.challenge_id);
+      const expiredVerifyRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '+919876543210', otp: capturedOtp2, challenge_id: resendData.challenge_id })
+      });
+      const expiredVerifyData = await expiredVerifyRes.json();
+
+      // F. Resend again, verify real OTP succeeds (even with stale Auth header), creates valid JWT restored via /api/auth/me, and enforces single-use
+      smsOtpHelpers._testOnlyBypassResendCooldown('+919876543210');
+      const send3Res = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '9876543210' })
+      });
+      const send3Data = await send3Res.json();
+      const capturedOtp3 = String(lastSmsPayload?.otp || '');
+
+      const okVerifyRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': 'Bearer expired.stale.token'
+        },
+        body: JSON.stringify({ mobile: '+919876543210', otp: capturedOtp3, challenge_id: send3Data.challenge_id })
+      });
+      const okVerifyData = await okVerifyRes.json();
+
+      // Replay must be rejected (single-use)
+      const replayRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '+919876543210', otp: capturedOtp3, challenge_id: send3Data.challenge_id })
+      });
+      const replayData = await replayRes.json();
+
+      // Session restores on /api/auth/me (reload parity)
+      const restoreRes = await fetch(`${baseUrl}/api/auth/me`, {
+        headers: { 'Authorization': `Bearer ${okVerifyData.access_token}` }
+      });
+      const restoreData = await restoreRes.json();
+
+      // G. Exceed resend limit on 5th send in window (3 resends already used -> 4th send succeeds, 5th hits OTP_RESEND_LIMIT)
+      smsOtpHelpers._testOnlyBypassResendCooldown('+919876543210');
+      const send4Res = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '9876543210' })
+      });
+      smsOtpHelpers._testOnlyBypassResendCooldown('+919876543210');
+      const send5LimitRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '9876543210' })
+      });
+      const send5LimitData = await send5LimitRes.json();
+
+      assert(
+        'Real SMS OTP Login: +91 normalization, provider rejection 502, cooldown, attempt lockout, expiry, single-use, resend cap & /api/auth/me restore',
+        rejRes.status === 502 &&
+          rejData.code === 'SMS_PROVIDER_REJECTED' &&
+          sendRes.status === 200 &&
+          sendData.status === 'OTP_SENT' &&
+          sendData.mobile_e164 === '+919876543210' &&
+          lastSmsPayload?.to === '+919876543210' &&
+          /^\d{6}$/.test(capturedOtp1) &&
+          !JSON.stringify(sendData).includes(capturedOtp1) &&
+          cooldownRes.status === 429 &&
+          cooldownData.code === 'OTP_RESEND_COOLDOWN' &&
+          lockedStatus === 429 &&
+          lockedCode === 'OTP_MAX_ATTEMPTS' &&
+          expiredVerifyRes.status === 400 &&
+          expiredVerifyData.code === 'OTP_EXPIRED' &&
+          okVerifyRes.status === 200 &&
+          Boolean(okVerifyData.access_token) &&
+          replayRes.status === 400 &&
+          replayData.code === 'OTP_ALREADY_USED' &&
+          restoreRes.status === 200 &&
+          restoreData.email === 'ramesh@tatito.in' &&
+          send4Res.status === 200 &&
+          send5LimitRes.status === 429 &&
+          send5LimitData.code === 'OTP_RESEND_LIMIT',
+        `Rej:${rejRes.status}, Send:${sendRes.status}, Cool:${cooldownRes.status}, Lock:${lockedCode}, Exp:${expiredVerifyData.code}, Verify:${okVerifyRes.status}, Replay:${replayData.code}, Restore:${restoreRes.status}, Cap:${send5LimitData.code}`
+      );
+    } finally {
+      if (prevSmsUrl === undefined) delete process.env.SMS_PROVIDER_URL;
+      else process.env.SMS_PROVIDER_URL = prevSmsUrl;
+      if (prevSmsKey === undefined) delete process.env.SMS_PROVIDER_KEY;
+      else process.env.SMS_PROVIDER_KEY = prevSmsKey;
+      if (prevSmsName === undefined) delete process.env.SMS_PROVIDER_NAME;
+      else process.env.SMS_PROVIDER_NAME = prevSmsName;
+      smsOtpHelpers._testOnlyResetOtpStore();
+      await new Promise<void>((resolve) => smsGatewayMock.close(() => resolve()));
+    }
 
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));

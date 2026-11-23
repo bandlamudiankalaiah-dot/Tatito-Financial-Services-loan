@@ -12,24 +12,50 @@ export function removeAuthToken() {
   localStorage.removeItem('tatito_token');
 }
 
+let authExpiredHandler: (() => void) | null = null;
+
+export function registerAuthExpiredHandler(cb: () => void) {
+  authExpiredHandler = cb;
+}
+
 export async function apiRequest<T = any>(
   endpoint: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const isPublicAuthEndpoint =
+    endpoint === '/auth/login' ||
+    endpoint === '/auth/register' ||
+    endpoint === '/auth/request-otp' ||
+    endpoint === '/auth/login-otp' ||
+    endpoint === '/auth/forgot-password' ||
+    endpoint === '/auth/reset-password' ||
+    endpoint === '/auth/verify-otp';
+
   const token = getAuthToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     ...(options.headers as Record<string, string> || {}),
   };
 
-  if (token) {
+  if (token && !isPublicAuthEndpoint) {
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const response = await fetch(`${API_BASE}${endpoint}`, {
-    ...options,
-    headers,
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}${endpoint}`, {
+      ...options,
+      headers,
+    });
+  } catch (networkErr: any) {
+    const err = new Error(
+      networkErr?.message || 'Unable to reach Tatito API server. Please check your connection and retry.'
+    );
+    (err as any).status = 0;
+    (err as any).isNetworkError = true;
+    (err as any).isTransient = true;
+    throw err;
+  }
 
   const contentType = response.headers.get('content-type') || '';
   let data: any = null;
@@ -45,7 +71,17 @@ export async function apiRequest<T = any>(
     const errorMsg = data?.detail || data?.error || `Request failed with status ${response.status}`;
     const error = new Error(errorMsg);
     (error as any).status = response.status;
+    (error as any).code = data?.code;
     (error as any).data = data;
+    (error as any).isAuthError = response.status === 401;
+    (error as any).isTransient = response.status >= 500 || response.status === 429;
+
+    const isPublicAuthAttempt = isPublicAuthEndpoint || endpoint === '/auth/me';
+
+    if (response.status === 401 && token && !isPublicAuthAttempt && authExpiredHandler) {
+      authExpiredHandler();
+    }
+
     throw error;
   }
 
@@ -60,7 +96,7 @@ export const api = {
     apiRequest('/auth/register', { method: 'POST', body: JSON.stringify(data) }),
   requestMobileOtp: (mobile: string) =>
     apiRequest('/auth/request-otp', { method: 'POST', body: JSON.stringify({ mobile }) }),
-  loginWithOtp: (data: { mobile: string; otp: string; full_name?: string }) =>
+  loginWithOtp: (data: { mobile: string; otp: string; challenge_id?: string }) =>
     apiRequest('/auth/login-otp', { method: 'POST', body: JSON.stringify(data) }),
   changePassword: (data: { current_password: string; new_password: string }) =>
     apiRequest('/auth/change-password', { method: 'POST', body: JSON.stringify(data) }),
@@ -314,9 +350,15 @@ export const api = {
   smartSearch: (q: string) =>
     apiRequest(`/superapp/search?q=${encodeURIComponent(q)}`),
 
-  // Live Connections & Market Benchmarks
+  // Live Connections, Real-Time API Gateways & Market Benchmarks
   getLiveStatus: () =>
     apiRequest('/live/status'),
+  getLiveGateways: () =>
+    apiRequest('/live/gateways'),
+  triggerLiveScenario: (data: { scenario: string; amount?: number; note?: string }) =>
+    apiRequest('/live/scenarios/trigger', { method: 'POST', body: JSON.stringify(data) }),
+  sendGatewayWebhook: (data: { transaction_ref: string; status: string; event_type?: string; amount?: number }) =>
+    apiRequest('/live/webhooks/gateway', { method: 'POST', body: JSON.stringify(data) }),
   getMarketBenchmarks: () =>
     apiRequest('/live/benchmarks'),
   requestLiveConnect: (data: { full_name: string; phone: string; topic?: string; preferred_channel?: string }) =>

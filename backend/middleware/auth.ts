@@ -21,6 +21,8 @@ export function getJwtSecret(): string {
 }
 
 const JWT_EXPIRES_IN = '7d';
+const JWT_ISSUER = 'tatito-financial-services';
+const JWT_ALGORITHM: jwt.Algorithm = 'HS256';
 
 export interface AuthUserPayload {
   userId: number;
@@ -40,7 +42,12 @@ export function generateToken(user: { id: number; email: string; role: string; f
     role: user.role as any,
     fullName: user.full_name
   };
-  return jwt.sign(payload, getJwtSecret(), { expiresIn: JWT_EXPIRES_IN, jwtid: crypto.randomUUID() });
+  return jwt.sign(payload, getJwtSecret(), {
+    algorithm: JWT_ALGORITHM,
+    issuer: JWT_ISSUER,
+    expiresIn: JWT_EXPIRES_IN,
+    jwtid: crypto.randomUUID()
+  });
 }
 
 export async function hashPassword(plainText: string): Promise<string> {
@@ -73,6 +80,7 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   if (!authHeader || !authHeader.startsWith('Bearer ')) {
     return res.status(401).json({
       error: 'Unauthorized',
+      code: 'TOKEN_MISSING',
       detail: 'Missing or malformed Authorization header. Expected Bearer <token>'
     });
   }
@@ -81,19 +89,23 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
   if (isTokenRevoked(token)) {
     return res.status(401).json({
       error: 'Unauthorized',
+      code: 'TOKEN_REVOKED',
       detail: 'Session token has been revoked via logout. Please sign in again.'
     });
   }
 
   try {
-    const decoded = jwt.verify(token, getJwtSecret()) as AuthUserPayload;
+    const decoded = jwt.verify(token, getJwtSecret(), {
+      algorithms: [JWT_ALGORITHM],
+      issuer: JWT_ISSUER,
+    }) as AuthUserPayload;
     // Always check the current active user and current role from the database
     const user = await dbRepository.users.findById(decoded.userId);
     if (!user) {
-      return res.status(401).json({ error: 'Unauthorized', detail: 'User account not found' });
+      return res.status(401).json({ error: 'Unauthorized', code: 'USER_NOT_FOUND', detail: 'User account not found' });
     }
     if (!user.is_active) {
-      return res.status(403).json({ error: 'Forbidden', detail: 'User account is deactivated or suspended' });
+      return res.status(403).json({ error: 'Forbidden', code: 'ACCOUNT_DISABLED', detail: 'User account is deactivated or suspended' });
     }
 
     // Attach fresh live DB role and active identity to request
@@ -105,9 +117,13 @@ export async function requireAuth(req: AuthenticatedRequest, res: Response, next
     };
     next();
   } catch (err: any) {
+    const isExpired = err?.name === 'TokenExpiredError';
     return res.status(401).json({
       error: 'Unauthorized',
-      detail: 'Invalid or expired session token. Please re-authenticate.'
+      code: isExpired ? 'TOKEN_EXPIRED' : 'TOKEN_INVALID',
+      detail: isExpired
+        ? 'Your session expired. Please sign in again.'
+        : 'Invalid or expired session token. Please re-authenticate.'
     });
   }
 }

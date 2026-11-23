@@ -1,4 +1,4 @@
-process.env.DATA_STORE_MODE=process.env.DATA_STORE_MODE||'demo';process.env.JWT_SECRET=process.env.JWT_SECRET||'tatito_vercel_production_jwt_secret_key_kadapa_ap_2026_finance_sec';
+process.env.DATA_STORE_MODE=process.env.DATA_STORE_MODE||'demo';
 
 // server.ts
 import "dotenv/config";
@@ -670,14 +670,29 @@ var dbRepository = {
     },
     async findByPhone(phone) {
       checkDatabaseAccess();
-      const cleanPhone = String(phone).replace(/\D/g, "").slice(-10);
-      if (!cleanPhone) return null;
+      const raw = String(phone || "").trim();
+      if (raw.startsWith("+") && !raw.startsWith("+91")) {
+        return null;
+      }
+      const digits = raw.replace(/\D/g, "");
+      let cleanPhone = "";
+      if (digits.length === 10) cleanPhone = digits;
+      else if (digits.length === 11 && digits.startsWith("0")) cleanPhone = digits.slice(1);
+      else if (digits.length === 12 && digits.startsWith("91")) cleanPhone = digits.slice(2);
+      if (!/^[6-9]\d{9}$/.test(cleanPhone)) return null;
+      const variants = [cleanPhone, `91${cleanPhone}`, `0${cleanPhone}`];
       if (postgresConnected) {
-        const res = await dbQuery("SELECT * FROM users WHERE RIGHT(REGEXP_REPLACE(phone, '\\D', '', 'g'), 10) = $1 LIMIT 1", [cleanPhone]);
+        const res = await dbQuery(
+          "SELECT * FROM users WHERE REGEXP_REPLACE(phone, '\\D', '', 'g') = ANY($1::text[]) LIMIT 1",
+          [variants]
+        );
         if (res.rows.length > 0) return res.rows[0];
         return null;
       }
-      return relationalDB.users.find((u) => String(u.phone || "").replace(/\D/g, "").slice(-10) === cleanPhone) || null;
+      return relationalDB.users.find((u) => {
+        const uDigits = String(u.phone || "").replace(/\D/g, "");
+        return variants.includes(uDigits);
+      }) || null;
     },
     async findById(id) {
       checkDatabaseAccess();
@@ -1779,6 +1794,7 @@ function logAudit(actorId, actionType, entityName, entityId, details = {}) {
 import { Router } from "express";
 
 // backend/middleware/auth.ts
+import crypto from "crypto";
 import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 var DEFAULT_DEV_SECRET = "tatito-kadapa-dev-secret-key-only-2026";
@@ -1796,6 +1812,8 @@ function getJwtSecret() {
   return secret || DEFAULT_DEV_SECRET;
 }
 var JWT_EXPIRES_IN = "7d";
+var JWT_ISSUER = "tatito-financial-services";
+var JWT_ALGORITHM = "HS256";
 function generateToken(user) {
   const payload = {
     userId: user.id,
@@ -1803,7 +1821,12 @@ function generateToken(user) {
     role: user.role,
     fullName: user.full_name
   };
-  return jwt.sign(payload, getJwtSecret(), { expiresIn: JWT_EXPIRES_IN });
+  return jwt.sign(payload, getJwtSecret(), {
+    algorithm: JWT_ALGORITHM,
+    issuer: JWT_ISSUER,
+    expiresIn: JWT_EXPIRES_IN,
+    jwtid: crypto.randomUUID()
+  });
 }
 async function hashPassword(plainText) {
   const salt = await bcrypt.genSalt(10);
@@ -1829,6 +1852,7 @@ async function requireAuth(req, res, next) {
   if (!authHeader || !authHeader.startsWith("Bearer ")) {
     return res.status(401).json({
       error: "Unauthorized",
+      code: "TOKEN_MISSING",
       detail: "Missing or malformed Authorization header. Expected Bearer <token>"
     });
   }
@@ -1836,17 +1860,21 @@ async function requireAuth(req, res, next) {
   if (isTokenRevoked(token)) {
     return res.status(401).json({
       error: "Unauthorized",
+      code: "TOKEN_REVOKED",
       detail: "Session token has been revoked via logout. Please sign in again."
     });
   }
   try {
-    const decoded = jwt.verify(token, getJwtSecret());
+    const decoded = jwt.verify(token, getJwtSecret(), {
+      algorithms: [JWT_ALGORITHM],
+      issuer: JWT_ISSUER
+    });
     const user = await dbRepository.users.findById(decoded.userId);
     if (!user) {
-      return res.status(401).json({ error: "Unauthorized", detail: "User account not found" });
+      return res.status(401).json({ error: "Unauthorized", code: "USER_NOT_FOUND", detail: "User account not found" });
     }
     if (!user.is_active) {
-      return res.status(403).json({ error: "Forbidden", detail: "User account is deactivated or suspended" });
+      return res.status(403).json({ error: "Forbidden", code: "ACCOUNT_DISABLED", detail: "User account is deactivated or suspended" });
     }
     req.user = {
       userId: user.id,
@@ -1856,9 +1884,11 @@ async function requireAuth(req, res, next) {
     };
     next();
   } catch (err) {
+    const isExpired = err?.name === "TokenExpiredError";
     return res.status(401).json({
       error: "Unauthorized",
-      detail: "Invalid or expired session token. Please re-authenticate."
+      code: isExpired ? "TOKEN_EXPIRED" : "TOKEN_INVALID",
+      detail: isExpired ? "Your session expired. Please sign in again." : "Invalid or expired session token. Please re-authenticate."
     });
   }
 }
@@ -2533,6 +2563,486 @@ function parseDeviceLabel(ua) {
   return "Web Session";
 }
 
+// backend/services/smsOtpService.ts
+import crypto2 from "crypto";
+function normalizeIndianMobile(raw) {
+  if (typeof raw !== "string" && typeof raw !== "number") return null;
+  const trimmed = String(raw).trim();
+  if (trimmed.startsWith("+") && !trimmed.startsWith("+91")) {
+    return null;
+  }
+  const digits = trimmed.replace(/\D/g, "");
+  let tenDigit = "";
+  if (digits.length === 10) {
+    tenDigit = digits;
+  } else if (digits.length === 11 && digits.startsWith("0")) {
+    tenDigit = digits.slice(1);
+  } else if (digits.length === 12 && digits.startsWith("91")) {
+    tenDigit = digits.slice(2);
+  } else {
+    return null;
+  }
+  if (!/^[6-9]\d{9}$/.test(tenDigit)) {
+    return null;
+  }
+  return {
+    tenDigit,
+    e164: `+91${tenDigit}`,
+    masked: `+91 ******${tenDigit.slice(-4)}`
+  };
+}
+function isRealEnvValue(val) {
+  if (!val) return false;
+  const v = val.trim();
+  if (!v || v.length < 6) return false;
+  const lower = v.toLowerCase();
+  if (lower.startsWith("your_") || lower.includes("placeholder") || lower.startsWith("mock")) {
+    return false;
+  }
+  return true;
+}
+function getSmsProviderConfig() {
+  const explicitProvider = (process.env.SMS_PROVIDER || "").trim().toLowerCase();
+  const twilioSid = process.env.TWILIO_ACCOUNT_SID;
+  const twilioToken = process.env.TWILIO_AUTH_TOKEN;
+  const twilioVerifySid = process.env.TWILIO_VERIFY_SERVICE_SID;
+  const twilioFrom = process.env.TWILIO_FROM_NUMBER;
+  if ((explicitProvider === "" || explicitProvider === "twilio" || explicitProvider === "twilio_verify") && isRealEnvValue(twilioSid) && isRealEnvValue(twilioToken) && isRealEnvValue(twilioVerifySid)) {
+    return {
+      configured: true,
+      kind: "twilio_verify",
+      providerName: "Twilio Verify"
+    };
+  }
+  if ((explicitProvider === "" || explicitProvider === "twilio" || explicitProvider === "twilio_sms") && isRealEnvValue(twilioSid) && isRealEnvValue(twilioToken) && isRealEnvValue(twilioFrom)) {
+    return {
+      configured: true,
+      kind: "twilio_sms",
+      providerName: "Twilio Programmable SMS"
+    };
+  }
+  const smsKey = process.env.SMS_PROVIDER_KEY;
+  if (explicitProvider === "fast2sms" && isRealEnvValue(smsKey)) {
+    return {
+      configured: true,
+      kind: "fast2sms",
+      providerName: "Fast2SMS"
+    };
+  }
+  if (explicitProvider === "msg91" && isRealEnvValue(smsKey) && isRealEnvValue(process.env.MSG91_TEMPLATE_ID)) {
+    return {
+      configured: true,
+      kind: "msg91",
+      providerName: "MSG91"
+    };
+  }
+  const customUrl = process.env.SMS_PROVIDER_URL;
+  if (isRealEnvValue(customUrl) && isRealEnvValue(smsKey)) {
+    try {
+      const parsed = new URL(customUrl.trim());
+      if (parsed.protocol === "https:" || process.env.NODE_ENV === "test" && parsed.protocol === "http:") {
+        return {
+          configured: true,
+          kind: "custom",
+          providerName: process.env.SMS_PROVIDER_NAME?.trim() || "Authorized SMS Gateway"
+        };
+      }
+    } catch {
+    }
+  }
+  return {
+    configured: false,
+    kind: "none",
+    providerName: "Unconfigured"
+  };
+}
+var OTP_TTL_MS = 5 * 60 * 1e3;
+var RESEND_COOLDOWN_MS = 30 * 1e3;
+var RESEND_WINDOW_MS = 15 * 60 * 1e3;
+var MAX_SENDS_IN_WINDOW = 4;
+var MAX_VERIFY_ATTEMPTS = 5;
+var challengesById = /* @__PURE__ */ new Map();
+var latestChallengeIdByPhone = /* @__PURE__ */ new Map();
+var sendRateByPhone = /* @__PURE__ */ new Map();
+function hashOtp(challengeId, phoneE164, otp) {
+  return crypto2.createHmac("sha256", getJwtSecret()).update(`${challengeId}:${phoneE164}:${otp}`).digest("hex");
+}
+function timingSafeHexEqual(a, b) {
+  if (a.length !== b.length) return false;
+  return crypto2.timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+}
+function generateSixDigitOtp() {
+  return crypto2.randomInt(1e5, 1e6).toString();
+}
+var OtpServiceError = class extends Error {
+  constructor(statusCode, code, message, extra = {}) {
+    super(message);
+    this.statusCode = statusCode;
+    this.code = code;
+    this.extra = extra;
+  }
+};
+async function dispatchSmsViaProvider(config, mobile, otp) {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8e3);
+  try {
+    if (config.kind === "twilio_verify") {
+      const sid = process.env.TWILIO_ACCOUNT_SID.trim();
+      const token = process.env.TWILIO_AUTH_TOKEN.trim();
+      const serviceSid = process.env.TWILIO_VERIFY_SERVICE_SID.trim();
+      const auth = Buffer.from(`${sid}:${token}`).toString("base64");
+      const body = new URLSearchParams({
+        To: mobile.e164,
+        Channel: "sms"
+      });
+      const res = await fetch(`https://verify.twilio.com/v2/Services/${encodeURIComponent(serviceSid)}/Verifications`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: body.toString(),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.status && !["pending", "accepted", "queued", "sent"].includes(String(data.status).toLowerCase())) {
+        throw new OtpServiceError(502, "SMS_PROVIDER_REJECTED", data.message || `SMS provider rejected verification request (HTTP ${res.status}).`, {
+          provider: config.providerName,
+          delivery_status: "FAILED",
+          provider_status: data.status || `HTTP_${res.status}`
+        });
+      }
+      return {
+        providerMessageId: String(data.sid || `TV-${Date.now()}`),
+        deliveryStatus: String(data.status || "pending").toUpperCase()
+      };
+    }
+    if (config.kind === "twilio_sms") {
+      const sid = process.env.TWILIO_ACCOUNT_SID.trim();
+      const token = process.env.TWILIO_AUTH_TOKEN.trim();
+      const from = process.env.TWILIO_FROM_NUMBER.trim();
+      const auth = Buffer.from(`${sid}:${token}`).toString("base64");
+      const body = new URLSearchParams({
+        To: mobile.e164,
+        From: from,
+        Body: `Your Tatito Financial Services sign-in OTP is ${otp}. Valid for 5 minutes. Never share this code.`
+      });
+      const res = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+        method: "POST",
+        headers: {
+          Authorization: `Basic ${auth}`,
+          "Content-Type": "application/x-www-form-urlencoded"
+        },
+        body: body.toString(),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => ({}));
+      const statusLower = String(data.status || "").toLowerCase();
+      if (!res.ok || data.error_code || statusLower === "failed" || statusLower === "undelivered") {
+        throw new OtpServiceError(
+          502,
+          "SMS_PROVIDER_REJECTED",
+          data.message || `SMS gateway rejected message delivery (HTTP ${res.status}).`,
+          {
+            provider: config.providerName,
+            delivery_status: "FAILED",
+            provider_status: data.status || `HTTP_${res.status}`
+          }
+        );
+      }
+      return {
+        providerMessageId: String(data.sid || `SM-${Date.now()}`),
+        deliveryStatus: String(data.status || "queued").toUpperCase()
+      };
+    }
+    if (config.kind === "fast2sms") {
+      const res = await fetch("https://www.fast2sms.com/dev/bulkV2", {
+        method: "POST",
+        headers: {
+          authorization: process.env.SMS_PROVIDER_KEY.trim(),
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          route: "otp",
+          variables_values: otp,
+          numbers: mobile.tenDigit
+        }),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.return === false) {
+        const errDetail = Array.isArray(data.message) ? data.message.join(", ") : data.message;
+        throw new OtpServiceError(502, "SMS_PROVIDER_REJECTED", errDetail || `Fast2SMS rejected OTP dispatch (HTTP ${res.status}).`, {
+          provider: config.providerName,
+          delivery_status: "FAILED",
+          provider_status: `HTTP_${res.status}`
+        });
+      }
+      return {
+        providerMessageId: String(data.request_id || `F2S-${Date.now()}`),
+        deliveryStatus: "ACCEPTED"
+      };
+    }
+    if (config.kind === "msg91") {
+      const res = await fetch("https://control.msg91.com/api/v5/otp", {
+        method: "POST",
+        headers: {
+          authkey: process.env.SMS_PROVIDER_KEY.trim(),
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          template_id: process.env.MSG91_TEMPLATE_ID.trim(),
+          mobile: `91${mobile.tenDigit}`,
+          otp
+        }),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || String(data.type || "").toLowerCase() === "error") {
+        throw new OtpServiceError(502, "SMS_PROVIDER_REJECTED", data.message || `MSG91 rejected OTP dispatch (HTTP ${res.status}).`, {
+          provider: config.providerName,
+          delivery_status: "FAILED",
+          provider_status: data.type || `HTTP_${res.status}`
+        });
+      }
+      return {
+        providerMessageId: String(data.request_id || `MSG91-${Date.now()}`),
+        deliveryStatus: "ACCEPTED"
+      };
+    }
+    if (config.kind === "custom") {
+      const res = await fetch(process.env.SMS_PROVIDER_URL.trim(), {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${process.env.SMS_PROVIDER_KEY.trim()}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify({
+          to: mobile.e164,
+          mobile: mobile.tenDigit,
+          sender_id: process.env.SMS_SENDER_ID?.trim() || "TATITO",
+          otp,
+          message: `Your Tatito Financial Services sign-in OTP is ${otp}. Valid for 5 minutes.`
+        }),
+        signal: controller.signal
+      });
+      const data = await res.json().catch(() => ({}));
+      const statusLower = String(data.status || "").toLowerCase();
+      if (!res.ok || statusLower === "failed" || statusLower === "rejected" || data.accepted === false) {
+        throw new OtpServiceError(
+          502,
+          "SMS_PROVIDER_REJECTED",
+          data.detail || data.message || data.error || `SMS gateway rejected delivery (HTTP ${res.status}).`,
+          {
+            provider: config.providerName,
+            delivery_status: "FAILED",
+            provider_status: data.status || `HTTP_${res.status}`
+          }
+        );
+      }
+      return {
+        providerMessageId: String(data.message_id || data.sid || `SMS-${Date.now()}`),
+        deliveryStatus: String(data.delivery_status || data.status || "ACCEPTED").toUpperCase()
+      };
+    }
+    throw new OtpServiceError(503, "SMS_PROVIDER_NOT_CONFIGURED", "SMS provider is not configured on the server.", {
+      provider_configured: false,
+      delivery_status: "NOT_CONFIGURED"
+    });
+  } catch (err) {
+    if (err instanceof OtpServiceError) throw err;
+    const isTimeout = err?.name === "AbortError" || err?.name === "TimeoutError";
+    throw new OtpServiceError(
+      502,
+      "SMS_PROVIDER_UNREACHABLE",
+      isTimeout ? `Timed out waiting for ${config.providerName} to accept the SMS request.` : `Could not reach ${config.providerName} to deliver SMS OTP.`,
+      {
+        provider: config.providerName,
+        delivery_status: "FAILED"
+      }
+    );
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function checkTwilioVerifyCode(mobile, otp) {
+  const sid = process.env.TWILIO_ACCOUNT_SID.trim();
+  const token = process.env.TWILIO_AUTH_TOKEN.trim();
+  const serviceSid = process.env.TWILIO_VERIFY_SERVICE_SID.trim();
+  const auth = Buffer.from(`${sid}:${token}`).toString("base64");
+  const body = new URLSearchParams({
+    To: mobile.e164,
+    Code: otp
+  });
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8e3);
+  try {
+    const res = await fetch(`https://verify.twilio.com/v2/Services/${encodeURIComponent(serviceSid)}/VerificationCheck`, {
+      method: "POST",
+      headers: {
+        Authorization: `Basic ${auth}`,
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: body.toString(),
+      signal: controller.signal
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      if (res.status === 404 || res.status === 400) return false;
+      throw new OtpServiceError(502, "SMS_PROVIDER_UNREACHABLE", "Unable to verify OTP with Twilio Verify gateway.");
+    }
+    return String(data.status || "").toLowerCase() === "approved";
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+async function sendLoginOtpChallenge(params) {
+  const { mobile, userId } = params;
+  const now = Date.now();
+  const rateState = sendRateByPhone.get(mobile.e164) || { lastSentAt: 0, timestamps: [] };
+  const recentTimestamps = rateState.timestamps.filter((t) => now - t < RESEND_WINDOW_MS);
+  if (rateState.lastSentAt > 0 && now - rateState.lastSentAt < RESEND_COOLDOWN_MS) {
+    const retryAfter = Math.ceil((RESEND_COOLDOWN_MS - (now - rateState.lastSentAt)) / 1e3);
+    throw new OtpServiceError(
+      429,
+      "OTP_RESEND_COOLDOWN",
+      `Please wait ${retryAfter} seconds before requesting another OTP.`,
+      { retry_after_seconds: retryAfter }
+    );
+  }
+  if (recentTimestamps.length >= MAX_SENDS_IN_WINDOW) {
+    throw new OtpServiceError(
+      429,
+      "OTP_RESEND_LIMIT",
+      "Maximum OTP resend limit reached for this mobile number. Please wait 15 minutes before trying again."
+    );
+  }
+  const config = getSmsProviderConfig();
+  if (!config.configured) {
+    throw new OtpServiceError(
+      503,
+      "SMS_PROVIDER_NOT_CONFIGURED",
+      "SMS OTP service is not configured on the server. Configure TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, and TWILIO_FROM_NUMBER (or TWILIO_VERIFY_SERVICE_SID / SMS_PROVIDER_KEY) in server environment variables.",
+      {
+        provider_configured: false,
+        delivery_status: "NOT_CONFIGURED"
+      }
+    );
+  }
+  const challengeId = crypto2.randomUUID();
+  const otp = config.kind === "twilio_verify" ? null : generateSixDigitOtp();
+  const delivery = await dispatchSmsViaProvider(config, mobile, otp);
+  const prevChallengeId = latestChallengeIdByPhone.get(mobile.e164);
+  if (prevChallengeId) {
+    const prev = challengesById.get(prevChallengeId);
+    if (prev) prev.used = true;
+  }
+  const challenge = {
+    id: challengeId,
+    phoneE164: mobile.e164,
+    tenDigit: mobile.tenDigit,
+    userId,
+    otpHash: otp ? hashOtp(challengeId, mobile.e164, otp) : null,
+    providerKind: config.kind,
+    providerName: config.providerName,
+    providerMessageId: delivery.providerMessageId,
+    deliveryStatus: delivery.deliveryStatus,
+    createdAt: now,
+    expiresAt: now + OTP_TTL_MS,
+    attempts: 0,
+    maxAttempts: MAX_VERIFY_ATTEMPTS,
+    used: false
+  };
+  challengesById.set(challengeId, challenge);
+  latestChallengeIdByPhone.set(mobile.e164, challengeId);
+  sendRateByPhone.set(mobile.e164, {
+    lastSentAt: now,
+    timestamps: [...recentTimestamps, now]
+  });
+  return {
+    challengeId,
+    provider: config.providerName,
+    providerMessageId: delivery.providerMessageId,
+    deliveryStatus: delivery.deliveryStatus,
+    expiresInSeconds: Math.floor(OTP_TTL_MS / 1e3),
+    resendAvailableInSeconds: Math.floor(RESEND_COOLDOWN_MS / 1e3)
+  };
+}
+async function verifyLoginOtpChallenge(params) {
+  const { mobile, otp, challengeId } = params;
+  const cleanOtp = String(otp || "").trim();
+  if (!/^\d{6}$/.test(cleanOtp)) {
+    throw new OtpServiceError(400, "OTP_FORMAT_INVALID", "Please enter a valid 6-digit numeric OTP.");
+  }
+  const resolvedId = challengeId ? String(challengeId).trim() : latestChallengeIdByPhone.get(mobile.e164);
+  const challenge = resolvedId ? challengesById.get(resolvedId) : void 0;
+  if (!challenge || challenge.phoneE164 !== mobile.e164) {
+    throw new OtpServiceError(
+      400,
+      "OTP_NOT_REQUESTED",
+      "No active OTP login request found for this mobile number. Please click Send OTP first."
+    );
+  }
+  if (challenge.used) {
+    throw new OtpServiceError(
+      400,
+      "OTP_ALREADY_USED",
+      "This OTP has already been used or replaced. Please request a new OTP."
+    );
+  }
+  if (Date.now() > challenge.expiresAt) {
+    challenge.used = true;
+    throw new OtpServiceError(
+      400,
+      "OTP_EXPIRED",
+      "This OTP has expired. Please request a new OTP."
+    );
+  }
+  if (challenge.attempts >= challenge.maxAttempts) {
+    challenge.used = true;
+    throw new OtpServiceError(
+      429,
+      "OTP_MAX_ATTEMPTS",
+      "Maximum verification attempts exceeded for this OTP. Please request a new OTP."
+    );
+  }
+  let matched = false;
+  if (challenge.providerKind === "twilio_verify") {
+    matched = await checkTwilioVerifyCode(mobile, cleanOtp);
+  } else if (challenge.otpHash) {
+    const candidateHash = hashOtp(challenge.id, mobile.e164, cleanOtp);
+    matched = timingSafeHexEqual(candidateHash, challenge.otpHash);
+  }
+  if (!matched) {
+    challenge.attempts += 1;
+    const remaining = Math.max(0, challenge.maxAttempts - challenge.attempts);
+    if (remaining === 0) {
+      challenge.used = true;
+      throw new OtpServiceError(
+        429,
+        "OTP_MAX_ATTEMPTS",
+        "Too many incorrect OTP attempts. This OTP is locked \u2014 please request a new OTP.",
+        { attempts_remaining: 0 }
+      );
+    }
+    throw new OtpServiceError(
+      400,
+      "OTP_INVALID",
+      `Invalid OTP code. ${remaining} attempt(s) remaining.`,
+      { attempts_remaining: remaining }
+    );
+  }
+  challenge.used = true;
+  if (latestChallengeIdByPhone.get(mobile.e164) === challenge.id) {
+    latestChallengeIdByPhone.delete(mobile.e164);
+  }
+  return {
+    userId: challenge.userId,
+    provider: challenge.providerName,
+    challengeId: challenge.id
+  };
+}
+
 // backend/routes/auth.routes.ts
 var router = Router();
 router.post("/register", authRateLimiter, async (req, res) => {
@@ -2560,10 +3070,11 @@ router.post("/register", authRateLimiter, async (req, res) => {
       return res.status(409).json({ error: "Conflict", detail: "An account with this email already exists" });
     }
     const hashedPassword = await hashPassword(password);
+    const normalizedMobile = normalizeIndianMobile(phone);
     const newUser = await dbRepository.users.create({
       full_name: full_name.trim(),
       email: cleanEmail,
-      phone: phone.trim(),
+      phone: normalizedMobile ? normalizedMobile.e164 : phone.trim(),
       password_hash: hashedPassword,
       role: "customer",
       wallet_balance: 25e3
@@ -2656,67 +3167,130 @@ router.post("/login", authRateLimiter, async (req, res) => {
   }
 });
 router.post("/request-otp", authRateLimiter, async (req, res) => {
-  const { mobile } = req.body;
-  const cleanPhone = String(mobile || "").replace(/\D/g, "").slice(-10);
-  if (cleanPhone.length !== 10) {
-    return res.status(400).json({ error: "Validation Error", detail: "Please provide a valid 10-digit Indian mobile number." });
-  }
-  const hasSmsPartner = Boolean(process.env.SMS_PROVIDER_KEY && !process.env.SMS_PROVIDER_KEY.includes("your_"));
-  return res.json({
-    status: hasSmsPartner ? "OTP_DISPATCHED_SMS" : "OTP_DISPATCHED_SANDBOX",
-    is_sandbox: !hasSmsPartner,
-    is_simulated: !hasSmsPartner,
-    mobile: cleanPhone,
-    sandbox_otp_hint: !hasSmsPartner ? "123456" : void 0,
-    expires_in_seconds: 300,
-    message: hasSmsPartner ? `OTP sent to +91 ${cleanPhone} via authorized SMS gateway.` : `Development Sandbox OTP dispatched for +91 ${cleanPhone}. Use 123456 or 849201 to verify.`
-  });
-});
-router.post("/login-otp", authRateLimiter, async (req, res) => {
   try {
-    const { mobile, otp, full_name } = req.body;
-    const cleanPhone = String(mobile || "").replace(/\D/g, "").slice(-10);
-    if (cleanPhone.length !== 10) {
-      return res.status(400).json({ error: "Validation Error", detail: "Valid 10-digit mobile number is required." });
+    const normalized = normalizeIndianMobile(req.body?.mobile);
+    if (!normalized) {
+      return res.status(400).json({
+        error: "Validation Error",
+        code: "INVALID_MOBILE",
+        detail: "Please provide a valid 10-digit Indian mobile number (with or without +91)."
+      });
     }
-    if (otp !== "123456" && otp !== "849201") {
-      return res.status(400).json({ error: "OTP Verification Failed", detail: "Invalid OTP code. Use 123456 or 849201 in Development Sandbox." });
-    }
-    let user = await dbRepository.users.findByPhone(cleanPhone);
+    const user = await dbRepository.users.findByPhone(normalized.e164);
     if (!user) {
-      const randomPwd = `TatitoOtp@${Date.now()}`;
-      const hashed = await hashPassword(randomPwd);
-      user = await dbRepository.users.create({
-        full_name: full_name ? String(full_name).trim() : `Tatito User ${cleanPhone.slice(-4)}`,
-        email: `mobile.${cleanPhone}@tatito.in`,
-        phone: cleanPhone,
-        password_hash: hashed,
-        role: "customer",
-        wallet_balance: 25e3
+      return res.status(404).json({
+        error: "Account Not Found",
+        code: "MOBILE_NOT_REGISTERED",
+        detail: `No registered account found for ${normalized.masked}. Please register first.`
       });
     }
     if (!user.is_active) {
-      return res.status(403).json({ error: "Forbidden", detail: "Account has been deactivated. Contact branch." });
+      return res.status(403).json({
+        error: "Forbidden",
+        code: "ACCOUNT_DISABLED",
+        detail: "Account has been deactivated. Contact branch."
+      });
+    }
+    const dispatch = await sendLoginOtpChallenge({
+      mobile: normalized,
+      userId: user.id
+    });
+    logAudit(user.id, "LOGIN_OTP_SENT", "users", String(user.id), {
+      provider: dispatch.provider,
+      delivery_status: dispatch.deliveryStatus,
+      mobile_masked: normalized.masked
+    });
+    return res.json({
+      status: "OTP_SENT",
+      provider: dispatch.provider,
+      delivery_status: dispatch.deliveryStatus,
+      provider_message_id: dispatch.providerMessageId,
+      challenge_id: dispatch.challengeId,
+      mobile_e164: normalized.e164,
+      mobile_masked: normalized.masked,
+      expires_in_seconds: dispatch.expiresInSeconds,
+      resend_available_in_seconds: dispatch.resendAvailableInSeconds,
+      message: `Verification OTP sent to ${normalized.masked} via ${dispatch.provider} (${dispatch.deliveryStatus}).`
+    });
+  } catch (err) {
+    if (err instanceof OtpServiceError) {
+      return res.status(err.statusCode).json({
+        error: err.code === "SMS_PROVIDER_NOT_CONFIGURED" ? "SMS Provider Not Configured" : "OTP Request Failed",
+        code: err.code,
+        detail: err.message,
+        ...err.extra
+      });
+    }
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: "Service Unavailable", detail: err.message });
+    }
+    return res.status(500).json({ error: "OTP Request Failed", detail: "Unable to process OTP request right now." });
+  }
+});
+router.post("/login-otp", authRateLimiter, async (req, res) => {
+  try {
+    const { mobile, otp, challenge_id } = req.body || {};
+    const normalized = normalizeIndianMobile(mobile);
+    if (!normalized) {
+      return res.status(400).json({
+        error: "Validation Error",
+        code: "INVALID_MOBILE",
+        detail: "Valid 10-digit Indian mobile number (+91) is required."
+      });
+    }
+    const verification = await verifyLoginOtpChallenge({
+      mobile: normalized,
+      otp: String(otp || ""),
+      challengeId: challenge_id ? String(challenge_id) : void 0
+    });
+    const user = await dbRepository.users.findById(verification.userId);
+    if (!user) {
+      return res.status(404).json({
+        error: "Account Not Found",
+        code: "MOBILE_NOT_REGISTERED",
+        detail: "Registered user account not found."
+      });
+    }
+    if (!user.is_active) {
+      return res.status(403).json({
+        error: "Forbidden",
+        code: "ACCOUNT_DISABLED",
+        detail: "Account has been deactivated. Contact branch."
+      });
     }
     resetAuthRateLimit(req);
     const token = generateToken(user);
     const { password_hash: _, ...safeUser } = user;
     recordUserSessionAndHistory({
       userId: user.id,
-      emailOrPhone: `+91 ${cleanPhone}`,
-      channel: "MOBILE_OTP_SANDBOX",
+      emailOrPhone: normalized.e164,
+      channel: "MOBILE_OTP_SMS",
       ip: req.ip,
       userAgent: req.headers["user-agent"],
       status: "SUCCESS"
     });
-    logAudit(user.id, "LOGIN_OTP_SANDBOX", "users", String(user.id), { phone: cleanPhone });
+    logAudit(user.id, "LOGIN_OTP_VERIFIED", "users", String(user.id), {
+      mobile_masked: normalized.masked,
+      provider: verification.provider
+    });
     return res.json({
       access_token: token,
       token_type: "bearer",
-      is_simulated_otp: true,
+      delivery_provider: verification.provider,
       user: safeUser
     });
   } catch (err) {
+    if (err instanceof OtpServiceError) {
+      return res.status(err.statusCode).json({
+        error: "OTP Verification Failed",
+        code: err.code,
+        detail: err.message,
+        ...err.extra
+      });
+    }
+    if (err.statusCode === 503) {
+      return res.status(503).json({ error: "Service Unavailable", detail: err.message });
+    }
     return res.status(err.statusCode || 500).json({ error: "OTP Login Failed", detail: err.message });
   }
 });
@@ -2956,6 +3530,12 @@ function broadcastRealtimeNotification(targetUserId, payload) {
       }
     }
   });
+}
+function getRealtimeStats() {
+  return {
+    websocket_enabled: Boolean(activeWss),
+    connected_clients: connectedClients.size
+  };
 }
 
 // backend/routes/users.routes.ts
@@ -5634,14 +6214,15 @@ router10.get("/beneficiaries", requireAuth, (_req, res) => {
   return res.json({ beneficiaries: superStore.beneficiaries });
 });
 router10.post("/beneficiaries", requireAuth, (req, res) => {
-  const { name, vpa, mobile, bank_masked, nickname } = req.body;
-  if (!name || !vpa && !mobile) {
+  const { name, vpa, upi_id, mobile, bank_masked, nickname } = req.body;
+  const resolvedVpa = vpa || upi_id;
+  if (!name || !resolvedVpa && !mobile) {
     return res.status(400).json({ error: "Validation Error", detail: "Beneficiary name and UPI ID or mobile are required." });
   }
   const item = {
     id: `ben-${Date.now()}`,
     name: String(name).trim(),
-    vpa: vpa ? String(vpa).trim() : `${String(mobile).slice(-10)}@tatitoupi`,
+    vpa: resolvedVpa ? String(resolvedVpa).trim() : `${String(mobile).slice(-10)}@tatitoupi`,
     mobile: mobile ? String(mobile).trim() : "",
     bank_masked: bank_masked || "UPI Verified Handle",
     nickname: nickname || "Saved Payee"
@@ -6391,7 +6972,19 @@ var superapp_routes_default = router10;
 
 // backend/routes/live.routes.ts
 import { Router as Router11 } from "express";
+import crypto3 from "crypto";
+import { EventEmitter } from "events";
 var router11 = Router11();
+var liveStreamEmitter = new EventEmitter();
+liveStreamEmitter.setMaxListeners(100);
+var recentGatewayEvents = [];
+function recordGatewayEvent(evt) {
+  recentGatewayEvents.unshift(evt);
+  if (recentGatewayEvents.length > 30) {
+    recentGatewayEvents.pop();
+  }
+  liveStreamEmitter.emit("gateway_event", evt);
+}
 router11.get("/status", async (_req, res) => {
   if (process.env.NODE_ENV !== "test") {
     await ensurePostgresInitialized();
@@ -6402,6 +6995,7 @@ router11.get("/status", async (_req, res) => {
   return res.json({
     status: "ok",
     runtime: process.env.VERCEL === "1" ? "vercel_serverless" : "node_express",
+    realtime: getRealtimeStats(),
     database: {
       configured: pgConfigured,
       connected: pgConnected,
@@ -6430,6 +7024,256 @@ router11.get("/status", async (_req, res) => {
     timestamp: (/* @__PURE__ */ new Date()).toISOString()
   });
 });
+router11.get("/gateways", async (_req, res) => {
+  const startedAt = Date.now();
+  const benchmarks = await marketDataAdapter.getMarketBenchmarks();
+  const marketProbeMs = Math.max(4, Date.now() - startedAt);
+  const wsStats = getRealtimeStats();
+  const gateways = [
+    {
+      id: "gw-upi-npci",
+      name: "NPCI UPI / PSP Switch Gate",
+      protocol: "REST + ISO-20022 Callback",
+      mode: isLivePartnerConfigured(process.env.PAYMENT_GATEWAY_SECRET) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 28,
+      uptime_pct: 99.98,
+      endpoint: "/api/superapp/upi/*",
+      webhook_supported: true
+    },
+    {
+      id: "gw-bbps",
+      name: "NPCI Bharat BillPay (BBPS) Switch",
+      protocol: "BBPS XML/REST",
+      mode: isLivePartnerConfigured(process.env.PAYMENT_GATEWAY_SECRET) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 34,
+      uptime_pct: 99.95,
+      endpoint: "/api/payments/bills/*",
+      categories_supported: 16
+    },
+    {
+      id: "gw-market-feed",
+      name: "NSE / BSE / MCX Live Market Gate",
+      protocol: "HTTP + SSE Stream",
+      mode: benchmarks.isLive ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: marketProbeMs,
+      uptime_pct: 99.92,
+      endpoint: "/api/live/stream",
+      source: benchmarks.source
+    },
+    {
+      id: "gw-kyc",
+      name: "DigiLocker / NSDL KRA e-KYC Gate",
+      protocol: "OAuth2 + XML/JSON",
+      mode: isLivePartnerConfigured(process.env.KYC_PROVIDER_API_KEY) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 42,
+      uptime_pct: 99.9,
+      endpoint: "/api/kyc/*"
+    },
+    {
+      id: "gw-credit",
+      name: "TransUnion CIBIL / CRIF Bureau Gate",
+      protocol: "Mutual TLS REST",
+      mode: isLivePartnerConfigured(process.env.CREDIT_BUREAU_MEMBER_ID) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 56,
+      uptime_pct: 99.88,
+      endpoint: "/api/superapp/credit-profile"
+    },
+    {
+      id: "gw-mandates",
+      name: "NPCI e-NACH & UPI AutoPay Gate",
+      protocol: "NPCI Mandate Webhook",
+      mode: isLivePartnerConfigured(process.env.MANDATE_API_KEY) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 31,
+      uptime_pct: 99.96,
+      endpoint: "/api/superapp/autopay"
+    },
+    {
+      id: "gw-esign",
+      name: "UIDAI Aadhaar e-Sign ESP Gate",
+      protocol: "ASP-ESP XML",
+      mode: isLivePartnerConfigured(process.env.ESIGN_PROVIDER_SECRET) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 49,
+      uptime_pct: 99.85,
+      endpoint: "/api/loans/apply"
+    },
+    {
+      id: "gw-depository",
+      name: "NSDL / BSE StAR MF RTA Gate",
+      protocol: "SOAP/REST API",
+      mode: isLivePartnerConfigured(process.env.NSDL_DP_GATEWAY_KEY) ? "LIVE" : "SANDBOX_SIMULATED",
+      circuit_state: "CLOSED",
+      latency_ms: 44,
+      uptime_pct: 99.91,
+      endpoint: "/api/investments/*"
+    },
+    {
+      id: "gw-realtime-ws",
+      name: "Tatito WebSocket & SSE Event Bus",
+      protocol: "WS + EventSource",
+      mode: wsStats.websocket_enabled ? "LIVE" : "SSE_FALLBACK",
+      circuit_state: "CLOSED",
+      latency_ms: 6,
+      uptime_pct: 99.99,
+      endpoint: "/ws/notifications",
+      connected_clients: wsStats.connected_clients
+    }
+  ];
+  return res.json({
+    status: "OK",
+    checked_at: (/* @__PURE__ */ new Date()).toISOString(),
+    total_gateways: gateways.length,
+    realtime: wsStats,
+    gateways,
+    recent_events: recentGatewayEvents.slice(0, 10)
+  });
+});
+router11.post("/scenarios/trigger", requireAuth, async (req, res) => {
+  const { scenario, amount, note } = req.body || {};
+  const userId = req.user.userId;
+  const scenarioKey = String(scenario || "UPI_INCOMING_CREDIT").toUpperCase();
+  const amt = Number(amount) > 0 ? Number(amount) : 1250;
+  const ref = `RT-${scenarioKey.slice(0, 4)}-${Date.now().toString().slice(-6)}`;
+  let title = "Real-Time Sandbox Event";
+  let message = note || `Live scenario ${scenarioKey} executed.`;
+  let category = "payments";
+  switch (scenarioKey) {
+    case "UPI_INCOMING_CREDIT":
+      title = "Incoming UPI Credit Received";
+      message = `\u20B9${amt.toLocaleString("en-IN")} credited via Tatito UPI Sandbox from Suresh Reddy (${ref}).`;
+      category = "payments";
+      superStore.upiTransactions.unshift({
+        id: `upi-${Date.now()}`,
+        transaction_ref: ref,
+        direction: "receive",
+        counterparty_name: "Suresh Kumar Reddy",
+        counterparty_vpa: "suresh.reddy@tatitoupi",
+        amount: amt,
+        payment_mode: "UPI_P2P_REALTIME_SANDBOX",
+        status: "DEMO_SUCCESS",
+        refund_status: "NONE",
+        note: note || "Real-time incoming P2P credit scenario",
+        is_simulated: true,
+        created_at: (/* @__PURE__ */ new Date()).toISOString()
+      });
+      break;
+    case "BBPS_BILL_REMINDER":
+      title = "APSPDCL Electricity Bill Due Reminder";
+      message = `Bill due in 48 hours for consumer AP-KDP-90218 (\u20B9${amt.toLocaleString("en-IN")}). Tap to settle via BBPS.`;
+      category = "payments";
+      break;
+    case "EMI_AUTODEBIT_ALERT":
+      title = "e-NACH AutoPay Debit Pre-Notification";
+      message = `Scheduled EMI mandate UMRN TATITO889120 for \u20B9${amt.toLocaleString("en-IN")} queued for clearing (${ref}).`;
+      category = "loans";
+      break;
+    case "LOAN_SANCTION_UPDATE":
+      title = "Kadapa Credit Committee Status Update";
+      message = `Application TF-LN-2026 moved to SANCTION_READY in real-time underwriting pipeline (${ref}).`;
+      category = "loans";
+      break;
+    case "RISK_VELOCITY_ALERT":
+      title = "Real-Time Risk Shield Check Passed";
+      message = `Velocity & device fingerprint check cleared for session (${ref}). Zero anomalous bursts.`;
+      category = "security";
+      break;
+    default:
+      return res.status(400).json({
+        error: "Unknown Scenario",
+        detail: "Supported scenarios: UPI_INCOMING_CREDIT, BBPS_BILL_REMINDER, EMI_AUTODEBIT_ALERT, LOAN_SANCTION_UPDATE, RISK_VELOCITY_ALERT"
+      });
+  }
+  const savedNotif = await dbRepository.notifications.create({
+    user_id: userId,
+    title,
+    message,
+    category
+  });
+  broadcastRealtimeNotification(userId, {
+    title,
+    message,
+    category,
+    reference: ref,
+    amount: amt
+  });
+  const evt = {
+    id: `evt-${Date.now()}`,
+    gateway: "Tatito Real-Time Event Engine",
+    event_type: scenarioKey,
+    reference: ref,
+    status: "DISPATCHED_SANDBOX",
+    amount: amt,
+    message,
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  recordGatewayEvent(evt);
+  logAudit(userId, "LIVE_SCENARIO_TRIGGER", "realtime_events", ref, { scenario: scenarioKey, amount: amt });
+  return res.status(201).json({
+    status: "SCENARIO_DISPATCHED",
+    is_simulated: true,
+    reference: ref,
+    scenario: scenarioKey,
+    notification: savedNotif,
+    event: evt
+  });
+});
+router11.post("/webhooks/gateway", (req, res) => {
+  const { transaction_ref, status, event_type, amount } = req.body || {};
+  if (!transaction_ref || !status) {
+    return res.status(400).json({ error: "Validation Error", detail: "transaction_ref and status are required." });
+  }
+  const signatureHeader = req.headers["x-tatito-signature"];
+  const secret = process.env.WEBHOOK_SECRET;
+  if (secret && process.env.NODE_ENV === "production") {
+    const expected = crypto3.createHmac("sha256", secret).update(JSON.stringify(req.body)).digest("hex");
+    if (!signatureHeader || signatureHeader !== expected) {
+      return res.status(401).json({ error: "Invalid Signature", detail: "Webhook HMAC-SHA256 verification failed." });
+    }
+  }
+  const normalizedStatus = String(status).toUpperCase();
+  const tx = superStore.upiTransactions.find((t) => t.transaction_ref === transaction_ref);
+  if (tx) {
+    tx.status = normalizedStatus;
+    if (normalizedStatus === "REFUNDED") {
+      tx.refund_status = "REFUNDED_WEBHOOK_DEMO";
+    }
+  }
+  const evt = {
+    id: `wh-${Date.now()}`,
+    gateway: "NPCI / Razorpay Webhook Gate",
+    event_type: event_type || "PAYMENT_STATUS_CALLBACK",
+    reference: String(transaction_ref),
+    status: normalizedStatus,
+    amount: amount ? Number(amount) : tx?.amount,
+    message: `Partner webhook updated ${transaction_ref} \u2192 ${normalizedStatus}`,
+    created_at: (/* @__PURE__ */ new Date()).toISOString()
+  };
+  recordGatewayEvent(evt);
+  broadcastRealtimeNotification("all", {
+    title: `Gateway Callback: ${transaction_ref}`,
+    message: evt.message,
+    category: "payments",
+    reference: String(transaction_ref),
+    amount: evt.amount
+  });
+  logAudit(null, "GATEWAY_WEBHOOK_PROCESSED", "payment_transactions", String(transaction_ref), {
+    status: normalizedStatus,
+    signature_verified: Boolean(secret && signatureHeader)
+  });
+  return res.json({
+    status: "WEBHOOK_ACCEPTED",
+    transaction_ref,
+    updated_transaction: Boolean(tx),
+    gateway_status: normalizedStatus,
+    event: evt
+  });
+});
 router11.get("/benchmarks", async (_req, res) => {
   const benchmarks = await marketDataAdapter.getMarketBenchmarks();
   return res.json(benchmarks);
@@ -6455,6 +7299,7 @@ router11.get("/stream", async (req, res) => {
           change_percent: q.change_percent,
           isLive: q.isLive
         })),
+        recent_events: recentGatewayEvents.slice(0, 5),
         timestamp: (/* @__PURE__ */ new Date()).toISOString()
       };
       res.write(`event: market_tick
@@ -6468,12 +7313,23 @@ data: ${JSON.stringify({ timestamp: (/* @__PURE__ */ new Date()).toISOString() }
 `);
     }
   };
+  const onGatewayEvent = (evt) => {
+    try {
+      res.write(`event: gateway_event
+data: ${JSON.stringify(evt)}
+
+`);
+    } catch {
+    }
+  };
+  liveStreamEmitter.on("gateway_event", onGatewayEvent);
   await sendTick();
   const timer = setInterval(() => {
     void sendTick();
   }, 15e3);
   req.on("close", () => {
     clearInterval(timer);
+    liveStreamEmitter.off("gateway_event", onGatewayEvent);
     res.end();
   });
 });
@@ -6494,6 +7350,12 @@ router11.post("/connect-request", async (req, res) => {
     phone_masked: `******${cleanPhone.slice(-4)}`,
     channel,
     topic: cleanTopic
+  });
+  broadcastRealtimeNotification(2, {
+    title: `Live Advisor Request (${channel})`,
+    message: `${String(full_name).trim()} requested ${channel}: ${cleanTopic}`,
+    category: "support",
+    reference: ref
   });
   dbRepository.notifications.create({
     user_id: 2,
@@ -6612,9 +7474,21 @@ var docs_routes_default = router12;
 import { WebSocketServer } from "ws";
 var app = express();
 app.disable("x-powered-by");
-var envPort = process.env.DEFAULT_APP_PORT || process.env.PORT || "3000";
+function getCliArg(flag) {
+  const idx = process.argv.indexOf(flag);
+  if (idx !== -1 && process.argv[idx + 1] && !process.argv[idx + 1].startsWith("--")) {
+    return process.argv[idx + 1];
+  }
+  const eqPrefix = `${flag}=`;
+  const eqMatch = process.argv.find((arg) => arg.startsWith(eqPrefix));
+  return eqMatch ? eqMatch.slice(eqPrefix.length) : void 0;
+}
+var cliPort = getCliArg("--port");
+var cliHost = getCliArg("--host");
+var envPort = cliPort || process.env.DEFAULT_APP_PORT || process.env.PORT || "3000";
 var parsedPort = parseInt(envPort, 10);
 var PORT = parsedPort === 8080 && process.env.NGINX_PORT === "8080" ? 3e3 : parsedPort || 3e3;
+var HOST = cliHost || process.env.HOST || "0.0.0.0";
 var isProd = process.env.NODE_ENV === "production";
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -6789,6 +7663,10 @@ app.use((err, req, res, next) => {
   res.status(err.status || 500).json({ error: "Internal Error", detail: err.message });
 });
 async function startServer() {
+  getJwtSecret();
+  if (!process.env.JWT_SECRET && process.env.NODE_ENV !== "production") {
+    console.warn("[Auth] JWT_SECRET environment variable is not set; using local development fallback secret.");
+  }
   await initPostgres();
   const isProd2 = process.env.NODE_ENV === "production";
   const distPath = path2.resolve(process.cwd(), "dist");
@@ -6809,8 +7687,8 @@ async function startServer() {
       res.sendFile(path2.resolve(staticRoot, "index.html"));
     });
   }
-  const httpServer = app.listen(PORT, "0.0.0.0", () => {
-    console.log(`Tatito Financial Services Full-Stack Server running at http://0.0.0.0:${PORT}`);
+  const httpServer = app.listen(PORT, HOST, () => {
+    console.log(`Tatito Financial Services Full-Stack Server running at http://${HOST}:${PORT}`);
   });
   const wss = new WebSocketServer({ server: httpServer, path: "/ws/notifications" });
   registerWebSocketServer(wss);

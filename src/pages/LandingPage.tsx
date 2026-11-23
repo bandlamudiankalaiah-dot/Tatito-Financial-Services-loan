@@ -1,6 +1,7 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
+import { api } from '../services/api';
 
 interface ServiceItem {
   id: string;
@@ -116,6 +117,76 @@ export const LandingPage: React.FC = () => {
 
   // Selected Blog article reader state
   const [activeBlogId, setActiveBlogId] = useState<string | null>(null);
+
+  // Live Market Watch rows updated from /api/live/stream SSE
+  const [liveFeedActive, setLiveFeedActive] = useState<boolean>(false);
+  const [marketWatchRows, setMarketWatchRows] = useState<Array<{ sym: string; price: number; chg: string; up: boolean }>>([
+    { sym: 'NIFTY 50', price: 24850, chg: '+0.4%', up: true },
+    { sym: 'SENSEX', price: 81420, chg: '+0.3%', up: true },
+    { sym: 'GOLD 24K (/g)', price: 7650, chg: '+0.2%', up: true },
+    { sym: 'RELIANCE', price: 2945, chg: '+1.2%', up: true },
+  ]);
+
+  useEffect(() => {
+    const applyTick = (benchmarks: any, quotes?: any[]) => {
+      if (!benchmarks) return;
+      const reliance = Array.isArray(quotes) ? quotes.find((q) => q.symbol === 'RELIANCE') : null;
+      const nextRows = [
+        {
+          sym: 'NIFTY 50',
+          price: Number(benchmarks.nifty50?.value ?? 24850),
+          chg: `${Number(benchmarks.nifty50?.change_pct ?? 0.4) >= 0 ? '+' : ''}${Number(benchmarks.nifty50?.change_pct ?? 0.4).toFixed(2)}%`,
+          up: Number(benchmarks.nifty50?.change_pct ?? 0.4) >= 0,
+        },
+        {
+          sym: 'SENSEX',
+          price: Number(benchmarks.sensex?.value ?? 81420),
+          chg: `${Number(benchmarks.sensex?.change_pct ?? 0.3) >= 0 ? '+' : ''}${Number(benchmarks.sensex?.change_pct ?? 0.3).toFixed(2)}%`,
+          up: Number(benchmarks.sensex?.change_pct ?? 0.3) >= 0,
+        },
+        {
+          sym: 'GOLD 24K (/g)',
+          price: Number(benchmarks.gold24kPerGramInr ?? 7650),
+          chg: '24K Spot',
+          up: true,
+        },
+        {
+          sym: 'RELIANCE',
+          price: Number(reliance?.price ?? 2945),
+          chg: `${Number(reliance?.change_percent ?? 1.2) >= 0 ? '+' : ''}${Number(reliance?.change_percent ?? 1.2).toFixed(2)}%`,
+          up: Number(reliance?.change_percent ?? 1.2) >= 0,
+        },
+      ];
+      setMarketWatchRows(nextRows);
+    };
+
+    void api
+      .getMarketBenchmarks()
+      .then((b) => applyTick(b))
+      .catch(() => {});
+
+    if (typeof window === 'undefined' || !('EventSource' in window)) return;
+    let es: EventSource | null = null;
+    try {
+      es = new EventSource('/api/live/stream');
+      es.addEventListener('market_tick', (e: MessageEvent) => {
+        setLiveFeedActive(true);
+        try {
+          const data = JSON.parse(e.data);
+          applyTick(data.benchmarks, data.quotes);
+        } catch {
+          // ignore parse error
+        }
+      });
+      es.onerror = () => setLiveFeedActive(false);
+    } catch {
+      setLiveFeedActive(false);
+    }
+
+    return () => {
+      if (es) es.close();
+    };
+  }, []);
 
   // Interactive Loan EMI Calculator state (matching lp() and lc() in model)
   const [selectedLoanIdx, setSelectedLoanIdx] = useState(0);
@@ -746,7 +817,16 @@ export const LandingPage: React.FC = () => {
           {/* Trading & Demat + Market Watch */}
           <div>
             <div className="flex items-center justify-between mb-[12px]">
-              <h2 className="text-[21px] font-bold text-[var(--ink)] m-0">Trading &amp; market watch</h2>
+              <div className="flex items-center gap-2">
+                <h2 className="text-[21px] font-bold text-[var(--ink)] m-0">Trading &amp; market watch</h2>
+                <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded border ${
+                  liveFeedActive
+                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                    : 'bg-slate-100 text-slate-600 border-slate-200'
+                }`}>
+                  {liveFeedActive ? 'LIVE SSE' : 'BENCHMARK'}
+                </span>
+              </div>
               <Link to="/stocks" className="text-xs font-semibold text-[var(--lt)] hover:underline">
                 Trading terminal →
               </Link>
@@ -762,12 +842,7 @@ export const LandingPage: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody>
-                  {[
-                    { sym: 'NIFTY 50', price: 24850, chg: '+0.4%', up: true },
-                    { sym: 'SENSEX', price: 81420, chg: '+0.3%', up: true },
-                    { sym: 'BANK NIFTY', price: 53210, chg: '-0.2%', up: false },
-                    { sym: 'RELIANCE', price: 2945, chg: '+1.2%', up: true },
-                  ].map((r) => (
+                  {marketWatchRows.map((r) => (
                     <tr key={r.sym} className="border-b last:border-b-0 border-[var(--line)]">
                       <td className="py-2.5 px-3 font-medium text-[var(--ink)]">{r.sym}</td>
                       <td className="py-2.5 px-3 font-tabular text-[var(--ink)]">

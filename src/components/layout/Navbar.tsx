@@ -5,6 +5,7 @@ import {
   Menu, X, ChevronDown, UserCheck, LogOut, LayoutDashboard, 
   Wallet, User as UserIcon, Bell, Sun, Moon, Search
 } from 'lucide-react';
+import { api } from '../../services/api';
 import { UserRole } from '../../types';
 
 export const Navbar: React.FC = () => {
@@ -14,6 +15,7 @@ export const Navbar: React.FC = () => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [roleDropdownOpen, setRoleDropdownOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
+  const [unreadCount, setUnreadCount] = useState<number>(0);
   const [isDark, setIsDark] = useState<boolean>(() => {
     try {
       const saved = localStorage.getItem('tatito_theme');
@@ -24,6 +26,56 @@ export const Navbar: React.FC = () => {
       return false;
     }
   });
+
+  useEffect(() => {
+    if (!isAuthenticated) {
+      setUnreadCount(0);
+      return;
+    }
+    let active = true;
+    const loadUnread = async () => {
+      try {
+        const res = await api.getNotifications();
+        const list = Array.isArray(res) ? res : (res?.notifications || []);
+        if (active) {
+          setUnreadCount(list.filter((n: any) => !n.is_read).length);
+        }
+      } catch {
+        // ignore transient badge polling error
+      }
+    };
+    void loadUnread();
+
+    const onUpdated = () => void loadUnread();
+    window.addEventListener('tatito:notifications-updated', onUpdated);
+
+    let socket: WebSocket | null = null;
+    if (typeof window !== 'undefined' && 'WebSocket' in window) {
+      try {
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const q = user?.id ? `?userId=${user.id}` : '';
+        socket = new WebSocket(`${proto}//${window.location.host}/ws/notifications${q}`);
+        socket.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg?.type === 'NOTIFICATION_EVENT') {
+              setUnreadCount((c) => c + 1);
+            }
+          } catch {
+            // ignore
+          }
+        };
+      } catch {
+        // ignore WS error in serverless preview
+      }
+    }
+
+    return () => {
+      active = false;
+      window.removeEventListener('tatito:notifications-updated', onUpdated);
+      if (socket) socket.close();
+    };
+  }, [isAuthenticated, user?.id]);
 
   useEffect(() => {
     if (isDark) {
@@ -156,16 +208,18 @@ export const Navbar: React.FC = () => {
             )}
           </button>
 
-          {/* Notification Bell with Gold Count Badge */}
+          {/* Notification Bell with Live Unread Count Badge */}
           <Link
             to="/notifications"
             className="inline-flex items-center px-2 py-1.5 rounded-[10px] hover:bg-[var(--bg)] text-[var(--ink)] transition-colors"
             title="Notifications"
           >
             <Bell className="w-4 h-4" />
-            <i className="not-italic text-[11px] font-bold bg-[var(--ac2)] text-[#2a1d00] rounded-[9px] px-1.5 ml-1">
-              3
-            </i>
+            {unreadCount > 0 && (
+              <i className="not-italic text-[11px] font-bold bg-[var(--ac2)] text-[#2a1d00] rounded-[9px] px-1.5 ml-1">
+                {unreadCount}
+              </i>
+            )}
           </Link>
 
           {isAuthenticated ? (

@@ -60,9 +60,57 @@ export const StocksPage: React.FC = () => {
   };
 
   useEffect(() => {
-    loadData();
-    const interval = setInterval(loadData, 15000); // 15s live quote polling
-    return () => clearInterval(interval);
+    void loadData();
+    const interval = setInterval(() => void loadData(), 15000); // 15s live quote polling
+
+    let es: EventSource | null = null;
+    if (typeof window !== 'undefined' && 'EventSource' in window) {
+      try {
+        es = new EventSource('/api/live/stream');
+        es.addEventListener('market_tick', (e: MessageEvent) => {
+          try {
+            const payload = JSON.parse(e.data);
+            if (payload.benchmarks) {
+              setBenchmarks(payload.benchmarks);
+            }
+            if (Array.isArray(payload.quotes)) {
+              setStocks((prev) =>
+                prev.map((stock) => {
+                  const tick = payload.quotes.find((q: any) => q.symbol === stock.symbol);
+                  if (!tick) return stock;
+                  return {
+                    ...stock,
+                    price: tick.price,
+                    change: tick.change,
+                    change_percent: tick.change_percent,
+                  };
+                })
+              );
+              setSelectedStock((prev) => {
+                if (!prev) return prev;
+                const tick = payload.quotes.find((q: any) => q.symbol === prev.symbol);
+                if (!tick) return prev;
+                return {
+                  ...prev,
+                  price: tick.price,
+                  change: tick.change,
+                  change_percent: tick.change_percent,
+                };
+              });
+            }
+          } catch {
+            // ignore malformed tick
+          }
+        });
+      } catch {
+        // fallback to interval polling
+      }
+    }
+
+    return () => {
+      clearInterval(interval);
+      if (es) es.close();
+    };
   }, [isAuthenticated]);
 
   const sectors = ['ALL', ...Array.from(new Set(stocks.map(s => s.sector)))];

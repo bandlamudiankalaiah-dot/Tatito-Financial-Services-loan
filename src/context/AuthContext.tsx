@@ -1,6 +1,12 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import { useNavigate, useLocation } from 'react-router-dom';
 import { User, UserRole } from '../types';
-import { api, getAuthToken, setAuthToken, removeAuthToken } from '../services/api';
+import { api, getAuthToken, setAuthToken, removeAuthToken, registerAuthExpiredHandler } from '../services/api';
+
+export interface SessionNotice {
+  type: 'expired' | 'transient';
+  message: string;
+}
 
 interface AuthContextType {
   user: User | null;
@@ -8,16 +14,36 @@ interface AuthContextType {
   token: string | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  sessionNotice: SessionNotice | null;
+  clearSessionNotice: () => void;
+  retrySessionCheck: () => Promise<void>;
   login: (email: string, password?: string) => Promise<User>;
   mockOtpLogin: (email: string, otp: string, role?: UserRole) => Promise<User>;
-  mobileOtpLogin: (mobile: string, otp: string, fullName?: string) => Promise<User>;
+  mobileOtpLogin: (mobile: string, otp: string, challengeId?: string) => Promise<User>;
   quickLogin: (targetRole: UserRole) => Promise<User>;
   register: (data: any) => Promise<User>;
   logout: () => Promise<void>;
-  refreshUser: () => Promise<void>;
+  refreshUser: (options?: { force?: boolean }) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
+
+// Module-level deduplication so React StrictMode double-invocation only executes
+// one GET /api/auth/me request for a given startup check.
+let inFlightMePromise: Promise<User> | null = null;
+
+function fetchMeDeduplicated(force = false): Promise<User> {
+  if (!force && inFlightMePromise) {
+    return inFlightMePromise;
+  }
+  const req = api.getMe().finally(() => {
+    if (inFlightMePromise === req) {
+      inFlightMePromise = null;
+    }
+  });
+  inFlightMePromise = req;
+  return req;
+}
 
 export const PRESET_ACCOUNTS: Record<UserRole, { email: string; name: string; password: string; roleName: string }> = {
   customer: {
@@ -53,33 +79,89 @@ export const PRESET_ACCOUNTS: Record<UserRole, { email: string; name: string; pa
 };
 
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const navigate = useNavigate();
+  const location = useLocation();
   const [user, setUser] = useState<User | null>(null);
-  const [token, setTokenState] = useState<string | null>(getAuthToken());
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [token, setTokenState] = useState<string | null>(() => getAuthToken());
+  const [isLoading, setIsLoading] = useState<boolean>(() => Boolean(getAuthToken()));
+  const [sessionNotice, setSessionNotice] = useState<SessionNotice | null>(null);
 
-  const refreshUser = async () => {
-    try {
+  const pathnameRef = React.useRef(location.pathname);
+  const navigateRef = React.useRef(navigate);
+  pathnameRef.current = location.pathname;
+  navigateRef.current = navigate;
+
+  const clearExpiredSession = useCallback((redirectToLogin = true) => {
+    removeAuthToken();
+    setTokenState(null);
+    setUser(null);
+    setSessionNotice((prev) =>
+      prev?.type === 'expired'
+        ? prev
+        : {
+            type: 'expired',
+            message: 'Your session expired. Please sign in again.',
+          }
+    );
+    if (redirectToLogin && pathnameRef.current !== '/login' && pathnameRef.current !== '/register') {
+      navigateRef.current('/login', { replace: true });
+    }
+  }, []);
+
+  const refreshUser = useCallback(
+    async (options?: { force?: boolean }) => {
       const currentToken = getAuthToken();
       if (!currentToken) {
         setUser(null);
+        setTokenState(null);
         setIsLoading(false);
         return;
       }
-      const userData = await api.getMe();
-      setUser(userData);
-    } catch (err) {
-      console.warn('Session verification failed:', err);
-      removeAuthToken();
-      setUser(null);
-      setTokenState(null);
-    } finally {
-      setIsLoading(false);
-    }
-  };
+
+      setIsLoading(true);
+      try {
+        const userData = await fetchMeDeduplicated(Boolean(options?.force));
+        setUser(userData);
+        setTokenState(currentToken);
+        setSessionNotice(null);
+      } catch (err: any) {
+        const status = err?.status;
+        const isConfirmedAuthFailure = status === 401 || status === 403 || err?.isAuthError;
+
+        if (isConfirmedAuthFailure) {
+          // Stale/expired/invalid JWT: clear stored session once and show user-friendly prompt
+          clearExpiredSession(true);
+        } else {
+          // Temporary network or 5xx server failure: preserve stored credentials & offer retry
+          setSessionNotice({
+            type: 'transient',
+            message: 'Temporary connection issue while checking your session. Stored credentials kept — please retry.',
+          });
+        }
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [clearExpiredSession]
+  );
 
   useEffect(() => {
-    refreshUser();
+    registerAuthExpiredHandler(() => {
+      clearExpiredSession(true);
+    });
+  }, [clearExpiredSession]);
+
+  useEffect(() => {
+    void refreshUser();
+  }, [refreshUser]);
+
+  const clearSessionNotice = useCallback(() => {
+    setSessionNotice(null);
   }, []);
+
+  const retrySessionCheck = useCallback(async () => {
+    await refreshUser({ force: true });
+  }, [refreshUser]);
 
   const login = async (email: string, password = 'Password@123'): Promise<User> => {
     const res = await api.login({ email, password });
@@ -87,6 +169,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthToken(res.access_token);
       setTokenState(res.access_token);
     }
+    setSessionNotice(null);
     setUser(res.user);
     return res.user;
   };
@@ -100,12 +183,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return await login(email, pass);
   };
 
-  const mobileOtpLogin = async (mobile: string, otp: string, fullName?: string): Promise<User> => {
-    const res = await api.loginWithOtp({ mobile, otp, full_name: fullName });
+  const mobileOtpLogin = async (mobile: string, otp: string, challengeId?: string): Promise<User> => {
+    const res = await api.loginWithOtp({ mobile, otp, challenge_id: challengeId });
     if (res.access_token) {
       setAuthToken(res.access_token);
       setTokenState(res.access_token);
     }
+    setSessionNotice(null);
     setUser(res.user);
     return res.user;
   };
@@ -121,6 +205,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       setAuthToken(res.access_token);
       setTokenState(res.access_token);
     }
+    setSessionNotice(null);
     setUser(res.user);
     return res.user;
   };
@@ -129,11 +214,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     try {
       await api.logout();
     } catch {
-      // Ignore
+      // Ignore network errors on logout
     } finally {
       removeAuthToken();
       setTokenState(null);
       setUser(null);
+      setSessionNotice(null);
     }
   };
 
@@ -147,6 +233,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         token,
         isAuthenticated: !!user,
         isLoading,
+        sessionNotice,
+        clearSessionNotice,
+        retrySessionCheck,
         login,
         mockOtpLogin,
         mobileOtpLogin,
