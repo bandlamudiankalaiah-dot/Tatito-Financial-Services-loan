@@ -327,16 +327,21 @@ export const LoginPage: React.FC = () => {
                   <input
                     type="tel"
                     required
-                    maxLength={14}
+                    maxLength={18}
                     value={mobileNumber}
                     onChange={(e) => {
                       const digits = e.target.value.replace(/\D/g, '');
                       const normalized10 =
-                        digits.length === 12 && digits.startsWith('91')
-                          ? digits.slice(2)
+                        digits.length >= 12 && digits.startsWith('91')
+                          ? digits.slice(2, 12)
                           : digits.length === 11 && digits.startsWith('0')
-                          ? digits.slice(1)
+                          ? digits.slice(1, 11)
                           : digits.slice(0, 10);
+                      if (normalized10 !== mobileNumber) {
+                        setMobileChallengeId(null);
+                        setMobileOtpSentMsg('');
+                        setErrorMsg('');
+                      }
                       setMobileNumber(normalized10);
                     }}
                     placeholder="9876543210"

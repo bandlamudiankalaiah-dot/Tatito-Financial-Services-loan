@@ -576,7 +576,8 @@ export class DatabaseUnavailableError extends Error {
 
 export function checkDatabaseAccess() {
   if (isProduction()) {
-    if (!postgresConnected && !(process.env.VERCEL === '1' && process.env.DATA_STORE_MODE === 'demo')) {
+    const allowDemoFallback = !isPostgresConfigured && process.env.DATA_STORE_MODE === 'demo';
+    if (!postgresConnected && !allowDemoFallback) {
       throw new DatabaseUnavailableError('PostgreSQL database is required in production mode and is currently unavailable.');
     }
   } else if (!postgresConnected && process.env.DATA_STORE_MODE !== 'demo') {

@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Link } from 'react-router-dom';
+import { Link, Navigate } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../services/api';
 import { 
@@ -16,7 +16,7 @@ import {
 } from 'recharts';
 
 export const CustomerDashboard: React.FC = () => {
-  const { user, refreshUser } = useAuth();
+  const { user, isAuthenticated, isLoading, refreshUser } = useAuth();
   const [applications, setApplications] = useState<LoanApplication[]>([]);
   const [activeLoans, setActiveLoans] = useState<any[]>([]);
   const [portfolio, setPortfolio] = useState<PortfolioSummary | null>(null);
@@ -45,8 +45,22 @@ export const CustomerDashboard: React.FC = () => {
   };
 
   useEffect(() => {
-    loadDashboardData();
-  }, []);
+    if (!isLoading && isAuthenticated) {
+      void loadDashboardData();
+    }
+  }, [isLoading, isAuthenticated]);
+
+  if (isLoading) {
+    return (
+      <div className="max-w-7xl mx-auto px-4 py-16 text-center text-xs font-semibold text-[var(--lt)]">
+        Verifying your Tatito session...
+      </div>
+    );
+  }
+
+  if (!isAuthenticated) {
+    return <Navigate to="/login?redirect=/dashboard" replace />;
+  }
 
   const handlePayEmi = async (loan: any) => {
     setPayingEmiId(loan.id);

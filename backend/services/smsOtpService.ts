@@ -162,8 +162,49 @@ const MAX_SENDS_IN_WINDOW = 4; // 1 initial + 3 resends
 const MAX_VERIFY_ATTEMPTS = 5;
 
 const challengesById = new Map<string, OtpChallenge>();
+const consumedChallengeIds = new Set<string>();
 const latestChallengeIdByPhone = new Map<string, string>();
 const sendRateByPhone = new Map<string, SendRateState>();
+
+interface SignedChallengePayload {
+  id: string;
+  phoneE164: string;
+  tenDigit: string;
+  userId: number;
+  otpHash: string | null;
+  providerKind: SmsProviderKind;
+  providerName: string;
+  expiresAt: number;
+}
+
+function signChallengeEnvelope(payload: SignedChallengePayload): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getJwtSecret())
+    .update(`otp-challenge:${encoded}`)
+    .digest('hex');
+  return `otp1.${encoded}.${sig}`;
+}
+
+function verifyChallengeEnvelope(token: string): SignedChallengePayload | null {
+  if (!token || !token.startsWith('otp1.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  if (!encoded || !/^[0-9a-f]+$/i.test(sig || '')) return null;
+  const expectedSig = crypto
+    .createHmac('sha256', getJwtSecret())
+    .update(`otp-challenge:${encoded}`)
+    .digest('hex');
+  if (!timingSafeHexEqual(sig.toLowerCase(), expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+    if (!parsed || typeof parsed.id !== 'string' || typeof parsed.phoneE164 !== 'string') return null;
+    return parsed as SignedChallengePayload;
+  } catch {
+    return null;
+  }
+}
 
 function hashOtp(challengeId: string, phoneE164: string, otp: string): string {
   return crypto
@@ -479,8 +520,20 @@ export async function sendLoginOtpChallenge(params: {
     );
   }
 
-  const challengeId = crypto.randomUUID();
+  const rawId = crypto.randomUUID();
   const otp = config.kind === 'twilio_verify' ? null : generateSixDigitOtp();
+  const otpHash = otp ? hashOtp(rawId, mobile.e164, otp) : null;
+  const expiresAt = now + OTP_TTL_MS;
+  const challengeId = signChallengeEnvelope({
+    id: rawId,
+    phoneE164: mobile.e164,
+    tenDigit: mobile.tenDigit,
+    userId,
+    otpHash,
+    providerKind: config.kind,
+    providerName: config.providerName,
+    expiresAt,
+  });
 
   // Execute external SMS provider call BEFORE recording rate limits or active challenge.
   // If delivery fails or is rejected, limits are not burned and no active challenge is stored.
@@ -490,21 +543,24 @@ export async function sendLoginOtpChallenge(params: {
   const prevChallengeId = latestChallengeIdByPhone.get(mobile.e164);
   if (prevChallengeId) {
     const prev = challengesById.get(prevChallengeId);
-    if (prev) prev.used = true;
+    if (prev) {
+      prev.used = true;
+      consumedChallengeIds.add(prev.id);
+    }
   }
 
   const challenge: OtpChallenge = {
-    id: challengeId,
+    id: rawId,
     phoneE164: mobile.e164,
     tenDigit: mobile.tenDigit,
     userId,
-    otpHash: otp ? hashOtp(challengeId, mobile.e164, otp) : null,
+    otpHash,
     providerKind: config.kind,
     providerName: config.providerName,
     providerMessageId: delivery.providerMessageId,
     deliveryStatus: delivery.deliveryStatus,
     createdAt: now,
-    expiresAt: now + OTP_TTL_MS,
+    expiresAt,
     attempts: 0,
     maxAttempts: MAX_VERIFY_ATTEMPTS,
     used: false,
@@ -539,7 +595,37 @@ export async function verifyLoginOtpChallenge(params: {
   }
 
   const resolvedId = challengeId ? String(challengeId).trim() : latestChallengeIdByPhone.get(mobile.e164);
-  const challenge = resolvedId ? challengesById.get(resolvedId) : undefined;
+  let challenge = resolvedId ? challengesById.get(resolvedId) : undefined;
+
+  if (!challenge && resolvedId) {
+    const restoredPayload = verifyChallengeEnvelope(resolvedId);
+    if (restoredPayload) {
+      if (consumedChallengeIds.has(restoredPayload.id)) {
+        throw new OtpServiceError(
+          400,
+          'OTP_ALREADY_USED',
+          'This OTP has already been used or replaced. Please request a new OTP.'
+        );
+      }
+      challenge = {
+        id: restoredPayload.id,
+        phoneE164: restoredPayload.phoneE164,
+        tenDigit: restoredPayload.tenDigit,
+        userId: restoredPayload.userId,
+        otpHash: restoredPayload.otpHash,
+        providerKind: restoredPayload.providerKind,
+        providerName: restoredPayload.providerName,
+        providerMessageId: 'serverless-restored',
+        deliveryStatus: 'ACCEPTED',
+        createdAt: Date.now(),
+        expiresAt: restoredPayload.expiresAt,
+        attempts: 0,
+        maxAttempts: MAX_VERIFY_ATTEMPTS,
+        used: false,
+      };
+      challengesById.set(resolvedId, challenge);
+    }
+  }
 
   if (!challenge || challenge.phoneE164 !== mobile.e164) {
     throw new OtpServiceError(
@@ -549,7 +635,7 @@ export async function verifyLoginOtpChallenge(params: {
     );
   }
 
-  if (challenge.used) {
+  if (challenge.used || consumedChallengeIds.has(challenge.id)) {
     throw new OtpServiceError(
       400,
       'OTP_ALREADY_USED',
@@ -559,6 +645,7 @@ export async function verifyLoginOtpChallenge(params: {
 
   if (Date.now() > challenge.expiresAt) {
     challenge.used = true;
+    consumedChallengeIds.add(challenge.id);
     throw new OtpServiceError(
       400,
       'OTP_EXPIRED',
@@ -568,6 +655,7 @@ export async function verifyLoginOtpChallenge(params: {
 
   if (challenge.attempts >= challenge.maxAttempts) {
     challenge.used = true;
+    consumedChallengeIds.add(challenge.id);
     throw new OtpServiceError(
       429,
       'OTP_MAX_ATTEMPTS',
@@ -588,6 +676,7 @@ export async function verifyLoginOtpChallenge(params: {
     const remaining = Math.max(0, challenge.maxAttempts - challenge.attempts);
     if (remaining === 0) {
       challenge.used = true;
+      consumedChallengeIds.add(challenge.id);
       throw new OtpServiceError(
         429,
         'OTP_MAX_ATTEMPTS',
@@ -605,14 +694,15 @@ export async function verifyLoginOtpChallenge(params: {
 
   // Enforce single-use
   challenge.used = true;
-  if (latestChallengeIdByPhone.get(mobile.e164) === challenge.id) {
+  consumedChallengeIds.add(challenge.id);
+  if (resolvedId && latestChallengeIdByPhone.get(mobile.e164) === resolvedId) {
     latestChallengeIdByPhone.delete(mobile.e164);
   }
 
   return {
     userId: challenge.userId,
     provider: challenge.providerName,
-    challengeId: challenge.id,
+    challengeId: resolvedId || challenge.id,
   };
 }
 
@@ -626,8 +716,15 @@ export function _testOnlyForceExpireChallenge(challengeId: string) {
 export function _testOnlyResetOtpStore() {
   if (process.env.NODE_ENV !== 'test') return;
   challengesById.clear();
+  consumedChallengeIds.clear();
   latestChallengeIdByPhone.clear();
   sendRateByPhone.clear();
+}
+
+export function _testOnlySimulateColdStart() {
+  if (process.env.NODE_ENV !== 'test') return;
+  challengesById.clear();
+  latestChallengeIdByPhone.clear();
 }
 
 export function _testOnlyBypassResendCooldown(phoneE164: string) {

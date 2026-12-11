@@ -1640,13 +1640,32 @@ async function runMasterTestSuite() {
       });
       const restoreData = await restoreRes.json();
 
-      // G. Exceed resend limit on 5th send in window (3 resends already used -> 4th send succeeds, 5th hits OTP_RESEND_LIMIT)
+      // G. Simulate serverless cold start / multi-instance verify via signed challenge_id + single-use replay rejection
       smsOtpHelpers._testOnlyBypassResendCooldown('+919876543210');
       const send4Res = await fetch(`${baseUrl}/api/auth/request-otp`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ mobile: '9876543210' })
       });
+      const send4Data = await send4Res.json();
+      const capturedOtp4 = String(lastSmsPayload?.otp || '');
+      smsOtpHelpers._testOnlySimulateColdStart();
+
+      const coldVerifyRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '+919876543210', otp: capturedOtp4, challenge_id: send4Data.challenge_id })
+      });
+      const coldVerifyData = await coldVerifyRes.json();
+
+      const coldReplayRes = await fetch(`${baseUrl}/api/auth/login-otp`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mobile: '+919876543210', otp: capturedOtp4, challenge_id: send4Data.challenge_id })
+      });
+      const coldReplayData = await coldReplayRes.json();
+
+      // H. Exceed resend limit on 5th send in window (4 sends already used -> 5th hits OTP_RESEND_LIMIT)
       smsOtpHelpers._testOnlyBypassResendCooldown('+919876543210');
       const send5LimitRes = await fetch(`${baseUrl}/api/auth/request-otp`, {
         method: 'POST',
@@ -1656,7 +1675,7 @@ async function runMasterTestSuite() {
       const send5LimitData = await send5LimitRes.json();
 
       assert(
-        'Real SMS OTP Login: +91 normalization, provider rejection 502, cooldown, attempt lockout, expiry, single-use, resend cap & /api/auth/me restore',
+        'Real SMS OTP Login: +91 normalization, provider rejection 502, cooldown, attempt lockout, expiry, single-use, cold-start verify, resend cap & /api/auth/me restore',
         rejRes.status === 502 &&
           rejData.code === 'SMS_PROVIDER_REJECTED' &&
           sendRes.status === 200 &&
@@ -1678,9 +1697,13 @@ async function runMasterTestSuite() {
           restoreRes.status === 200 &&
           restoreData.email === 'ramesh@tatito.in' &&
           send4Res.status === 200 &&
+          coldVerifyRes.status === 200 &&
+          Boolean(coldVerifyData.access_token) &&
+          coldReplayRes.status === 400 &&
+          coldReplayData.code === 'OTP_ALREADY_USED' &&
           send5LimitRes.status === 429 &&
           send5LimitData.code === 'OTP_RESEND_LIMIT',
-        `Rej:${rejRes.status}, Send:${sendRes.status}, Cool:${cooldownRes.status}, Lock:${lockedCode}, Exp:${expiredVerifyData.code}, Verify:${okVerifyRes.status}, Replay:${replayData.code}, Restore:${restoreRes.status}, Cap:${send5LimitData.code}`
+        `Rej:${rejRes.status}, Send:${sendRes.status}, Cool:${cooldownRes.status}, Lock:${lockedCode}, Exp:${expiredVerifyData.code}, Verify:${okVerifyRes.status}, Replay:${replayData.code}, Restore:${restoreRes.status}, Cold:${coldVerifyRes.status}/${coldReplayData.code}, Cap:${send5LimitData.code}`
       );
     } finally {
       if (prevSmsUrl === undefined) delete process.env.SMS_PROVIDER_URL;

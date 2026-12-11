@@ -4,6 +4,8 @@ process.env.DATA_STORE_MODE=process.env.DATA_STORE_MODE||'demo';
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import crypto4 from "crypto";
+import os from "os";
 import path2 from "path";
 import fs2 from "fs";
 
@@ -533,7 +535,8 @@ var DatabaseUnavailableError = class extends Error {
 };
 function checkDatabaseAccess() {
   if (isProduction()) {
-    if (!postgresConnected && !(process.env.VERCEL === "1" && process.env.DATA_STORE_MODE === "demo")) {
+    const allowDemoFallback = !isPostgresConfigured && process.env.DATA_STORE_MODE === "demo";
+    if (!postgresConnected && !allowDemoFallback) {
       throw new DatabaseUnavailableError("PostgreSQL database is required in production mode and is currently unavailable.");
     }
   } else if (!postgresConnected && process.env.DATA_STORE_MODE !== "demo") {
@@ -2662,8 +2665,30 @@ var RESEND_WINDOW_MS = 15 * 60 * 1e3;
 var MAX_SENDS_IN_WINDOW = 4;
 var MAX_VERIFY_ATTEMPTS = 5;
 var challengesById = /* @__PURE__ */ new Map();
+var consumedChallengeIds = /* @__PURE__ */ new Set();
 var latestChallengeIdByPhone = /* @__PURE__ */ new Map();
 var sendRateByPhone = /* @__PURE__ */ new Map();
+function signChallengeEnvelope(payload) {
+  const encoded = Buffer.from(JSON.stringify(payload), "utf8").toString("base64url");
+  const sig = crypto2.createHmac("sha256", getJwtSecret()).update(`otp-challenge:${encoded}`).digest("hex");
+  return `otp1.${encoded}.${sig}`;
+}
+function verifyChallengeEnvelope(token) {
+  if (!token || !token.startsWith("otp1.")) return null;
+  const parts = token.split(".");
+  if (parts.length !== 3) return null;
+  const [, encoded, sig] = parts;
+  if (!encoded || !/^[0-9a-f]+$/i.test(sig || "")) return null;
+  const expectedSig = crypto2.createHmac("sha256", getJwtSecret()).update(`otp-challenge:${encoded}`).digest("hex");
+  if (!timingSafeHexEqual(sig.toLowerCase(), expectedSig)) return null;
+  try {
+    const parsed = JSON.parse(Buffer.from(encoded, "base64url").toString("utf8"));
+    if (!parsed || typeof parsed.id !== "string" || typeof parsed.phoneE164 !== "string") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 function hashOtp(challengeId, phoneE164, otp) {
   return crypto2.createHmac("sha256", getJwtSecret()).update(`${challengeId}:${phoneE164}:${otp}`).digest("hex");
 }
@@ -2929,26 +2954,41 @@ async function sendLoginOtpChallenge(params) {
       }
     );
   }
-  const challengeId = crypto2.randomUUID();
+  const rawId = crypto2.randomUUID();
   const otp = config.kind === "twilio_verify" ? null : generateSixDigitOtp();
+  const otpHash = otp ? hashOtp(rawId, mobile.e164, otp) : null;
+  const expiresAt = now + OTP_TTL_MS;
+  const challengeId = signChallengeEnvelope({
+    id: rawId,
+    phoneE164: mobile.e164,
+    tenDigit: mobile.tenDigit,
+    userId,
+    otpHash,
+    providerKind: config.kind,
+    providerName: config.providerName,
+    expiresAt
+  });
   const delivery = await dispatchSmsViaProvider(config, mobile, otp);
   const prevChallengeId = latestChallengeIdByPhone.get(mobile.e164);
   if (prevChallengeId) {
     const prev = challengesById.get(prevChallengeId);
-    if (prev) prev.used = true;
+    if (prev) {
+      prev.used = true;
+      consumedChallengeIds.add(prev.id);
+    }
   }
   const challenge = {
-    id: challengeId,
+    id: rawId,
     phoneE164: mobile.e164,
     tenDigit: mobile.tenDigit,
     userId,
-    otpHash: otp ? hashOtp(challengeId, mobile.e164, otp) : null,
+    otpHash,
     providerKind: config.kind,
     providerName: config.providerName,
     providerMessageId: delivery.providerMessageId,
     deliveryStatus: delivery.deliveryStatus,
     createdAt: now,
-    expiresAt: now + OTP_TTL_MS,
+    expiresAt,
     attempts: 0,
     maxAttempts: MAX_VERIFY_ATTEMPTS,
     used: false
@@ -2975,7 +3015,36 @@ async function verifyLoginOtpChallenge(params) {
     throw new OtpServiceError(400, "OTP_FORMAT_INVALID", "Please enter a valid 6-digit numeric OTP.");
   }
   const resolvedId = challengeId ? String(challengeId).trim() : latestChallengeIdByPhone.get(mobile.e164);
-  const challenge = resolvedId ? challengesById.get(resolvedId) : void 0;
+  let challenge = resolvedId ? challengesById.get(resolvedId) : void 0;
+  if (!challenge && resolvedId) {
+    const restoredPayload = verifyChallengeEnvelope(resolvedId);
+    if (restoredPayload) {
+      if (consumedChallengeIds.has(restoredPayload.id)) {
+        throw new OtpServiceError(
+          400,
+          "OTP_ALREADY_USED",
+          "This OTP has already been used or replaced. Please request a new OTP."
+        );
+      }
+      challenge = {
+        id: restoredPayload.id,
+        phoneE164: restoredPayload.phoneE164,
+        tenDigit: restoredPayload.tenDigit,
+        userId: restoredPayload.userId,
+        otpHash: restoredPayload.otpHash,
+        providerKind: restoredPayload.providerKind,
+        providerName: restoredPayload.providerName,
+        providerMessageId: "serverless-restored",
+        deliveryStatus: "ACCEPTED",
+        createdAt: Date.now(),
+        expiresAt: restoredPayload.expiresAt,
+        attempts: 0,
+        maxAttempts: MAX_VERIFY_ATTEMPTS,
+        used: false
+      };
+      challengesById.set(resolvedId, challenge);
+    }
+  }
   if (!challenge || challenge.phoneE164 !== mobile.e164) {
     throw new OtpServiceError(
       400,
@@ -2983,7 +3052,7 @@ async function verifyLoginOtpChallenge(params) {
       "No active OTP login request found for this mobile number. Please click Send OTP first."
     );
   }
-  if (challenge.used) {
+  if (challenge.used || consumedChallengeIds.has(challenge.id)) {
     throw new OtpServiceError(
       400,
       "OTP_ALREADY_USED",
@@ -2992,6 +3061,7 @@ async function verifyLoginOtpChallenge(params) {
   }
   if (Date.now() > challenge.expiresAt) {
     challenge.used = true;
+    consumedChallengeIds.add(challenge.id);
     throw new OtpServiceError(
       400,
       "OTP_EXPIRED",
@@ -3000,6 +3070,7 @@ async function verifyLoginOtpChallenge(params) {
   }
   if (challenge.attempts >= challenge.maxAttempts) {
     challenge.used = true;
+    consumedChallengeIds.add(challenge.id);
     throw new OtpServiceError(
       429,
       "OTP_MAX_ATTEMPTS",
@@ -3018,6 +3089,7 @@ async function verifyLoginOtpChallenge(params) {
     const remaining = Math.max(0, challenge.maxAttempts - challenge.attempts);
     if (remaining === 0) {
       challenge.used = true;
+      consumedChallengeIds.add(challenge.id);
       throw new OtpServiceError(
         429,
         "OTP_MAX_ATTEMPTS",
@@ -3033,13 +3105,14 @@ async function verifyLoginOtpChallenge(params) {
     );
   }
   challenge.used = true;
-  if (latestChallengeIdByPhone.get(mobile.e164) === challenge.id) {
+  consumedChallengeIds.add(challenge.id);
+  if (resolvedId && latestChallengeIdByPhone.get(mobile.e164) === resolvedId) {
     latestChallengeIdByPhone.delete(mobile.e164);
   }
   return {
     userId: challenge.userId,
     provider: challenge.providerName,
-    challengeId: challenge.id
+    challengeId: resolvedId || challenge.id
   };
 }
 
@@ -7662,7 +7735,41 @@ app.use((err, req, res, next) => {
   console.error("Unhandled Server Error:", err);
   res.status(err.status || 500).json({ error: "Internal Error", detail: err.message });
 });
+function ensureRuntimeProductionSecrets() {
+  if (process.env.NODE_ENV === "production") {
+    const currentSecret = process.env.JWT_SECRET;
+    if (!currentSecret || currentSecret === DEFAULT_DEV_SECRET || currentSecret.length < 32) {
+      const runtimeSecretPath = path2.join(os.tmpdir(), ".tatito_runtime_jwt_secret");
+      let resolvedSecret = "";
+      try {
+        if (fs2.existsSync(runtimeSecretPath)) {
+          const cached = fs2.readFileSync(runtimeSecretPath, "utf8").trim();
+          if (cached.length >= 32) resolvedSecret = cached;
+        }
+      } catch {
+      }
+      if (!resolvedSecret) {
+        resolvedSecret = crypto4.randomBytes(32).toString("hex");
+        try {
+          fs2.writeFileSync(runtimeSecretPath, resolvedSecret, { encoding: "utf8", mode: 384 });
+        } catch {
+        }
+      }
+      process.env.JWT_SECRET = resolvedSecret;
+      console.warn(
+        "[Auth] JWT_SECRET not set in production environment; initialized ephemeral runtime signing key. Configure a persistent server-only JWT_SECRET (32+ chars) in your deployment environment variables for multi-instance sessions."
+      );
+    }
+    if (!process.env.DATA_STORE_MODE && !isPostgresConfiguredFlag()) {
+      process.env.DATA_STORE_MODE = "demo";
+      console.warn(
+        "[Data Store] DATABASE_URL not configured in production environment; running with fallback relational store (DATA_STORE_MODE=demo)."
+      );
+    }
+  }
+}
 async function startServer() {
+  ensureRuntimeProductionSecrets();
   getJwtSecret();
   if (!process.env.JWT_SECRET && process.env.NODE_ENV !== "production") {
     console.warn("[Auth] JWT_SECRET environment variable is not set; using local development fallback secret.");

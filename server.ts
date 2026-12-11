@@ -2,6 +2,8 @@ import 'dotenv/config';
 import express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
+import crypto from 'crypto';
+import os from 'os';
 import path from 'path';
 import fs from 'fs';
 
@@ -24,7 +26,7 @@ import docsRoutes from './backend/routes/docs.routes.ts';
 import { WebSocketServer } from 'ws';
 import { registerWebSocketServer } from './backend/services/realtime.ts';
 
-import { getJwtSecret } from './backend/middleware/auth.ts';
+import { getJwtSecret, DEFAULT_DEV_SECRET } from './backend/middleware/auth.ts';
 import { apiRateLimiter } from './backend/middleware/rateLimiter.ts';
 
 export const app = express();
@@ -229,8 +231,46 @@ app.use((err: any, req: Request, res: Response, next: NextFunction) => {
   res.status(err.status || 500).json({ error: 'Internal Error', detail: err.message });
 });
 
+function ensureRuntimeProductionSecrets() {
+  if (process.env.NODE_ENV === 'production') {
+    const currentSecret = process.env.JWT_SECRET;
+    if (!currentSecret || currentSecret === DEFAULT_DEV_SECRET || currentSecret.length < 32) {
+      const runtimeSecretPath = path.join(os.tmpdir(), '.tatito_runtime_jwt_secret');
+      let resolvedSecret = '';
+      try {
+        if (fs.existsSync(runtimeSecretPath)) {
+          const cached = fs.readFileSync(runtimeSecretPath, 'utf8').trim();
+          if (cached.length >= 32) resolvedSecret = cached;
+        }
+      } catch {
+        // Ignore read error in restricted filesystems
+      }
+      if (!resolvedSecret) {
+        resolvedSecret = crypto.randomBytes(32).toString('hex');
+        try {
+          fs.writeFileSync(runtimeSecretPath, resolvedSecret, { encoding: 'utf8', mode: 0o600 });
+        } catch {
+          // Ignore write error in read-only containers
+        }
+      }
+      process.env.JWT_SECRET = resolvedSecret;
+      console.warn(
+        '[Auth] JWT_SECRET not set in production environment; initialized ephemeral runtime signing key. Configure a persistent server-only JWT_SECRET (32+ chars) in your deployment environment variables for multi-instance sessions.'
+      );
+    }
+
+    if (!process.env.DATA_STORE_MODE && !isPostgresConfiguredFlag()) {
+      process.env.DATA_STORE_MODE = 'demo';
+      console.warn(
+        '[Data Store] DATABASE_URL not configured in production environment; running with fallback relational store (DATA_STORE_MODE=demo).'
+      );
+    }
+  }
+}
+
 // Static Web Serving & Development Server
 export async function startServer() {
+  ensureRuntimeProductionSecrets();
   // Validate server-only JWT signing/verification secret on startup
   getJwtSecret();
   if (!process.env.JWT_SECRET && process.env.NODE_ENV !== 'production') {
